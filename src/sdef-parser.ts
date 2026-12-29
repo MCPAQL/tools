@@ -14,6 +14,7 @@
  */
 
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 
 import type {
   DangerLevel,
@@ -334,25 +335,38 @@ function parseSuite(node: XmlNode): SdefSuite {
   };
 }
 
-/**
- * Parse an .sdef XML file into a structured representation.
- */
-export async function parseSdefFile(sdefPath: string): Promise<SdefParseResult> {
-  const xml = await readFile(sdefPath, "utf8");
-  return parseSdefXml(xml, sdefPath);
+function appBundleName(filePath: string): string | undefined {
+  // An embedded helper can have its own dictionary inside the host app.
+  for (const component of path.normalize(filePath).split(path.sep).reverse()) {
+    const name = component.match(/^(.+)\.app$/i)?.[1].trim();
+    if (name) return name;
+  }
 }
 
 /**
- * Parse .sdef XML content into a structured representation.
+ * Parse an .sdef file, optionally overriding its application's name.
  */
-export function parseSdefXml(xml: string, source = "unknown"): SdefParseResult {
+export async function parseSdefFile(sdefPath: string, appName?: string): Promise<SdefParseResult> {
+  const xml = await readFile(sdefPath.replace(/\/+$/, ""), "utf8");
+  return parseSdefXml(xml, sdefPath, appName);
+}
+
+/**
+ * Parse .sdef XML using an explicit name, the enclosing app bundle, or the
+ * dictionary title, in that order. The source can also be a diagnostic label.
+ */
+export function parseSdefXml(xml: string, source = "unknown", appName?: string): SdefParseResult {
   const root = parseXml(xml);
 
   if (root.tag !== "dictionary") {
     throw new Error(`Expected root element 'dictionary', got '${root.tag}' in ${source}.`);
   }
 
-  const application = attr(root, "title", source);
+  const application = appName?.trim()
+    || appBundleName(source)
+    || attr(root, "title").trim()
+    || path.basename(source).replace(/\.sdef$/i, "").trim()
+    || "unknown";
   const suites = findChildren(root, "suite").map(parseSuite);
 
   return { application, suites };
