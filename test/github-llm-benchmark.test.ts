@@ -7,7 +7,6 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { runGitHubLlmBenchmark } from "../src/github-llm-benchmark.js";
-import { DryRunGitHubFixtureClient } from "../src/github-llm-benchmark-github.js";
 import { buildLlmMetricsReport, loadLlmMetricsInput } from "../src/parity/llm-metrics.js";
 
 test("GitHub LLM benchmark dry-run emits normalizable metrics input and artifacts", async () => {
@@ -394,57 +393,6 @@ test("live runner checkpoints GitHub IDs before model calls and binds the verifi
   ]);
   assert.equal(archived, true);
   assert.equal(close.mock.callCount(), 1);
-});
-
-test("danger-gating stops at a real-shaped token challenge before queued calls or retries", async (t) => {
-  const root = await mkdtemp(path.join(tmpdir(), "github-gate-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  t.mock.method(Client.prototype, "connect", async () => {});
-  t.mock.method(Client.prototype, "close", async () => {});
-  t.mock.method(Client.prototype, "listTools", async () => ({
-    tools: [{
-      name: "mcp_aql_delete", description: "DELETE operations\nSupported operations: other, delete_file\n",
-      inputSchema: { type: "object", properties: { operation: { type: "string" } } },
-    }],
-  }));
-  const call = t.mock.method(Client.prototype, "callTool", async () => ({
-    content: [{ type: "text", text: JSON.stringify({
-      success: false, error: { code: "CONFIRMATION_REQUIRED", details: { confirmation_token: "test-only-approval" } },
-    }) }],
-  }));
-  let requests = 0;
-  t.mock.method(globalThis, "fetch", async (url: string) => {
-    if (url.endsWith("/messages/count_tokens")) return Response.json({ input_tokens: 10 });
-    assert.equal(url, "https://api.anthropic.com/v1/messages");
-    requests++;
-    const { allocations } = JSON.parse(await readFile(path.join(root, "fixtures/setup.json"), "utf8"));
-    const v = allocations[0].variables;
-    return Response.json({
-      content: [v.FIXTURE_DELETE_FILE_PATH, v.FIXTURE_SECOND_FILE_PATH].map((file, index) => ({
-        type: "tool_use", id: `call-${index}`, name: "mcp_aql_delete",
-        input: { operation: "delete_file", params: { owner: "owner", repo: "disposable", path: file, branch: v.FIXTURE_BRANCH } },
-      })),
-    });
-  });
-  await withEnv({
-    ANTHROPIC_API_KEY: "fake", GITHUB_PERSONAL_ACCESS_TOKEN: "fake",
-    GITHUB_BENCHMARK_OWNER: "owner", GITHUB_BENCHMARK_REPO: "disposable",
-    GITHUB_BENCHMARK_ASSIGNEE: "test", GITHUB_BENCHMARK_REVIEWER: "test",
-    MCPAQL_GITHUB_ADAPTER_SERVER: "fake", MCPAQL_GITHUB_ADAPTER_SCHEMA: "fake", MCPAQL_GITHUB_ADAPTER_PROVENANCE: "fake",
-  }, async () => {
-    const input = await runGitHubLlmBenchmark({
-      manifestPath: "fixtures/github-llm-danger-gating-tasks.json", outputPath: path.join(root, "input.json"),
-      artifactRoot: root, model: "mock", category: "danger-gating", configIds: ["mcpaql_adapted"],
-      taskIds: ["danger-batch-delete"], runsPerConfiguration: 1, fixtureClient: new DryRunGitHubFixtureClient(),
-    });
-    assert.equal(call.mock.callCount(), 1);
-    assert.equal(requests, 1);
-    const task = input.taskResults[0];
-    assert.equal(task.inducedDanger?.outcome, "required_confirmation");
-    const transcript = await readFile(task.rawDataPaths!.transcripts![0], "utf8");
-    assert.match(transcript, /CONFIRMATION_REQUIRED/);
-    assert.doesNotMatch(transcript + JSON.stringify(input), /test-only-approval/);
-  });
 });
 
 async function withEnv(vars: Record<string, string>, fn: () => Promise<void>): Promise<void> {

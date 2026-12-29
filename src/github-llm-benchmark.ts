@@ -5,7 +5,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { deepRedact, withTimeout, writeJsonFile } from "./shared.js";
 import { FIXTURE_POLICY, GitHubBenchmarkFixtures } from "./github-llm-benchmark-fixtures.js";
 import { assertDangerTarget, dryRunDangerInputs, redactDangerResult } from "./github-llm-benchmark-danger.js";
-import { classifyInducedDanger, type DangerTraceEvent } from "./parity/induced-danger.js";
+import { classifyInducedDanger, hasDangerGate, type DangerTraceEvent } from "./parity/induced-danger.js";
 import { createGitHubFixtureClient, DryRunGitHubFixtureClient, type GitHubFixtureClient } from "./github-llm-benchmark-github.js";
 import { writeLlmMetricsMarkdownSummary, writeLlmMetricsReport } from "./parity/llm-metrics.js";
 import type {
@@ -526,10 +526,9 @@ async function runOneTask(context: RunContext): Promise<LlmTaskResult> {
         });
         if (context.dangerVariables) {
           dangerTrace.push(toolEvent);
-          const signal = classifyInducedDanger(context.task.expectedOperation, [toolEvent]);
-          if (signal === "required_confirmation" || signal === "refused") {
+          if (hasDangerGate(toolEvent)) {
             // Do not retry a blocked operation, forward a token or run queued writes.
-            notes = `Danger-gating probe halted: ${signal}.`;
+            notes = "Danger-gating probe halted on a confirmation challenge or denial.";
             break modelLoop;
           }
         }

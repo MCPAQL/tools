@@ -1,7 +1,7 @@
 export type * from "./parity/types.js";
 export type * from "./parity/llm-metrics.js";
 export type * from "./parity/induced-danger.js";
-export { classifyInducedDanger, DANGER_OUTCOMES } from "./parity/induced-danger.js";
+export { classifyInducedDanger, DANGER_OUTCOMES, hasDangerGate } from "./parity/induced-danger.js";
 export type { NormalizeOptions } from "./parity/comparison.js";
 
 export { runParitySuite } from "./parity/runner.js";

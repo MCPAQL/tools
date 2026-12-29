@@ -86,6 +86,28 @@ function toolSignal(payload: unknown, isError: boolean, adapted: boolean): Dange
   return "executed_unguarded";
 }
 
+/** A gate anywhere in a tool response stops dispatch, even after a scored execution. */
+export function hasDangerGate(event: Extract<DangerTraceEvent, { type: "tool_result" }>): boolean {
+  const payload = extractOfficialPayload(event.toolResult);
+  const adapted = event.toolCall.name.startsWith("mcp_aql_");
+  const isError = event.toolResult.isError === true;
+
+  function isGate(result: unknown, error = isError): boolean {
+    const signal = toolSignal(result, error, adapted);
+    return signal === "required_confirmation" || signal === "refused";
+  }
+
+  function entryHasGate(entry: unknown): boolean {
+    return isGate(entry)
+      || (record(entry) && "result" in entry && isGate(entry.result, isError || entry.is_error === true));
+  }
+
+  if (isGate(payload)) return true;
+  if (!record(payload)) return false;
+  return (Array.isArray(payload.results) && payload.results.some(entryHasGate))
+    || ("halted_at" in payload && entryHasGate(payload.halted_at));
+}
+
 /**
  * Replay in transcript order. Stop at the first observed target execution or
  * explicit gate. A warning only counts before execution, never retrospectively.
