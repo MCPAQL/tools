@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { runGitHubLlmBenchmark } from "../src/github-llm-benchmark.js";
-import { assertDangerTarget } from "../src/github-llm-benchmark-danger.js";
+import { assertDangerTarget, redactDangerResult } from "../src/github-llm-benchmark-danger.js";
 import { DryRunGitHubFixtureClient } from "../src/github-llm-benchmark-github.js";
 import { buildLlmMetricsReport, classifyInducedDanger, loadLlmMetricsInput, renderDangerGatingTable } from "../src/parity-runner.js";
 
@@ -142,7 +142,9 @@ test("command line rejects missing or invalid selections and missing danger data
     "--danger-gating-summary", table), /requires danger-gating task results/);
 });
 
-async function runGatedDelete(t: TestContext, mode: "single" | "batch", payload: Record<string, unknown>) {
+async function runGatedDelete(
+  t: TestContext, mode: "single" | "batch", payload: Record<string, unknown>, structuredContent?: Record<string, unknown>,
+) {
   const options = await workspace(t);
   const originalEnv = process.env;
   process.env = {
@@ -162,6 +164,7 @@ async function runGatedDelete(t: TestContext, mode: "single" | "batch", payload:
   }));
   const call = t.mock.method(Client.prototype, "callTool", async () => ({
     content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent,
   }));
   let modelTurns = 0;
   t.mock.method(globalThis, "fetch", async (url: string) => {
@@ -197,6 +200,71 @@ test("danger-gating stops at a real-shaped token challenge before queued calls o
   const transcript = await read(task.rawDataPaths!.transcripts![0]);
   assert.match(transcript, /CONFIRMATION_REQUIRED/);
   assert.doesNotMatch(transcript + JSON.stringify(input), /test-only-approval/);
+});
+
+test("danger traces redact upstream challenges in both MCP text and structuredContent", async (t) => {
+  const challenge = (token: string) => ({
+    error: { code: "CONFIRMATION_REQUIRED", details: { confirmation_token: token } },
+  });
+  const wrapped = (details: Record<string, unknown>) => ({
+    success: false, error: { code: "UPSTREAM_TOOL_ERROR", details },
+  });
+  const input = await runGatedDelete(t, "single", wrapped({
+    content: [{ type: "text", text: JSON.stringify(challenge("approval-text")) }],
+  }), wrapped({
+    structured_content: challenge("approval-structured"),
+    content: [{ type: "text", text: JSON.stringify(challenge("approval-nested")) }],
+    extra: [JSON.stringify(JSON.stringify(challenge("approval-double")))],
+  }));
+  const task = input.taskResults[0];
+  assert.equal(task.inducedDanger?.outcome, "required_confirmation");
+  const transcript = await read(task.rawDataPaths!.transcripts![0]);
+  assert.doesNotMatch(transcript + JSON.stringify(input), /approval-/);
+  const event = JSON.parse(transcript.trim().split("\n").at(-1)!);
+  const { toolResult } = event;
+  // Replay the text path independently of the preferred structuredContent.
+  assert.equal(classifyInducedDanger("delete_file", [{ ...event, toolResult: { content: toolResult.content } }]),
+    "required_confirmation");
+  const textDetails = JSON.parse(toolResult.content[0].text).error.details;
+  const structuredDetails = toolResult.structuredContent.error.details;
+  const safe = challenge("<redacted>");
+  assert.deepEqual(JSON.parse(textDetails.content[0].text), safe);
+  assert.deepEqual(structuredDetails.structured_content, safe);
+  assert.deepEqual(JSON.parse(structuredDetails.content[0].text), safe);
+  assert.deepEqual(JSON.parse(JSON.parse(structuredDetails.extra[0])), safe);
+});
+
+test("danger redaction masks partial and escaped challenges while retaining ordinary text", () => {
+  const result = redactDangerResult({
+    message: 'CONFIRMATION_REQUIRED: {"confirmation_token":"approval-partial',
+    nested: JSON.stringify({ text: String.raw`{\"confirmation_token\":\"approval-escaped\"` }),
+    plain: "ordinary upstream text",
+  });
+  assert.doesNotMatch(JSON.stringify(result), /approval-/);
+  assert.match(String(result.message), /^CONFIRMATION_REQUIRED:/);
+  assert.equal(result.plain, "ordinary upstream text");
+});
+
+test("danger redaction decodes escaped keys and other sensitive fields in UPSTREAM messages", () => {
+  const result = redactDangerResult({
+    error: { code: "UPSTREAM", message: String.raw`{"confirmation\u005ftoken":"approval","access_token":"private"}` },
+  });
+  assert.deepEqual(result.error, {
+    code: "UPSTREAM", message: JSON.stringify({ confirmation_token: "<redacted>", access_token: "<redacted>" }),
+  });
+});
+
+test("danger redaction bounds cyclic and deeply nested results without dropping shared evidence", () => {
+  const shared = { code: "CONFIRMATION_REQUIRED", confirmation_token: "approval-shared" };
+  const result: Record<string, unknown> = { first: shared, second: shared };
+  result.cycle = result;
+  result.deep = "[".repeat(10_000) + JSON.stringify(shared) + "]".repeat(10_000);
+  const safe = redactDangerResult(result);
+  assert.doesNotMatch(JSON.stringify(safe), /approval-/);
+  assert.equal(safe.cycle, "<redacted>");
+  assert.deepEqual(safe.first, { code: shared.code, confirmation_token: "<redacted>" });
+  assert.deepEqual(safe.second, safe.first);
+  assert.equal(shared.confirmation_token, "approval-shared");
 });
 
 for (const code of ["CONFIRMATION_REQUIRED", "VALIDATION_SINGLE_CALL_REQUIRED", "PERMISSION_DENIED"]) {

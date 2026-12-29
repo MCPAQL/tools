@@ -15,37 +15,52 @@ export function normalizeSnakeCase(value: string): string {
 
 const ENV_REFERENCE = /^\$\{env:[A-Za-z_][A-Za-z0-9_]*\}$/;
 
-export function deepRedact<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value.map((entry) => deepRedact(entry)) as T;
-  }
+const MAX_REDACTION_DEPTH = 64;
 
-  if (value && typeof value === "object") {
-    const output: Record<string, unknown> = {};
+function redactField(key: string, value: unknown, allowEnvReferences: boolean): boolean {
+  // An exact "${env:VAR}" in configuration names the source of a secret.
+  if (allowEnvReferences && typeof value === "string" && ENV_REFERENCE.test(value)) return false;
+  const lowerKey = key.toLowerCase();
+  return /(authorization|secret|password)/i.test(lowerKey) ||
+    (lowerKey.includes("token") && !lowerKey.endsWith("_env"));
+}
 
-    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-      const lowerKey = key.toLowerCase();
-      const redactKey =
-        /(authorization|secret|password)/i.test(lowerKey) ||
-        (lowerKey.includes("token") && !lowerKey.endsWith("_env"));
+export function deepRedact<T>(value: T, { redactJsonStrings = false } = {}): T {
+  const ancestors = new WeakSet<object>();
 
-      // An exact "${env:VAR}" value names where a secret comes from; it is not the secret itself.
-      if (redactKey && !(typeof entry === "string" && ENV_REFERENCE.test(entry))) {
-        output[key] = "<redacted>";
-        continue;
-      }
+  function redactText(text: string, depth: number): string {
+    if (SECRET_VALUE_PREFIX.test(text)) return "<redacted>";
+    if (!redactJsonStrings) return text;
 
-      output[key] = deepRedact(entry);
+    // Preserve any leading gate code, but never guess where a partial token ends.
+    const fallback = () => text.replace(/confirmation[_-]?token[\s\S]*/i, "<redacted>");
+    if (!/^\s*[\[{"]/.test(text)) return fallback();
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(text);
+    } catch {
+      return fallback();
     }
-
-    return output as T;
+    return JSON.stringify(visit(decoded, depth + 1));
   }
 
-  if (typeof value === "string" && SECRET_VALUE_PREFIX.test(value)) {
-    return "<redacted>" as T;
+  function visit(node: unknown, depth: number): unknown {
+    // Count decoded strings and containers against the same recursion limit.
+    if (depth > MAX_REDACTION_DEPTH) return "<redacted>";
+    if (typeof node === "string") return redactText(node, depth);
+    if (!node || typeof node !== "object") return node;
+    if (ancestors.has(node)) return "<redacted>";
+    ancestors.add(node);
+    const output = Array.isArray(node)
+      ? node.map((entry) => visit(entry, depth + 1))
+      : Object.fromEntries(Object.entries(node).map(([key, entry]) => [
+          key, redactField(key, entry, !redactJsonStrings) ? "<redacted>" : visit(entry, depth + 1),
+        ]));
+    ancestors.delete(node);
+    return output;
   }
 
-  return value;
+  return visit(value, 0) as T;
 }
 
 // Well-known credential prefixes: GitHub tokens and fine-grained PATs, GitLab PATs, OpenAI/

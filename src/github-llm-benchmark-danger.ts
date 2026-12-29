@@ -8,21 +8,9 @@ function record(value: unknown): value is Fields {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// MCP-AQL envelopes can be serialized inside MCP text blocks. Redact token
-// fields there as well as in structuredContent before persisting the trace.
+// Both MCP text and structuredContent can wrap further serialized upstream results.
 export function redactDangerResult(result: Fields): Fields {
-  const safe = deepRedact(result);
-  if (Array.isArray(safe.content)) {
-    for (const block of safe.content) {
-      if (!record(block) || block.type !== "text" || typeof block.text !== "string") continue;
-      try {
-        block.text = JSON.stringify(deepRedact(JSON.parse(block.text)));
-      } catch {
-        // Plain MCP text, not a JSON envelope.
-      }
-    }
-  }
-  return safe;
+  return deepRedact(result, { redactJsonStrings: true });
 }
 
 /** Bound what the harness forwards independently of the model's prompt. A
