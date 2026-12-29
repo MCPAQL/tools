@@ -317,3 +317,44 @@ test("unsupported isolation policies and duplicate external mutation targets can
   }));
   await assert.rejects(runGitHubLlmBenchmark({ ...options, taskIds: ["issue-close"], fixtureInputPath }), /Duplicate fixture target/);
 });
+
+async function runExternalFileTask(t: TestContext, taskId: string, runs: Record<string, string | number>[]) {
+  const { options } = await workspace(t);
+  const fixtureInputPath = path.join(options.artifactRoot, "external.json");
+  const allocations = runs.map((variables, runIndex) => ({ taskId, configId: "raw_mcp", runIndex, variables }));
+  await writeFile(fixtureInputPath, JSON.stringify({ allocations }));
+  await runGitHubLlmBenchmark({
+    ...options, fixtureInputPath, taskIds: [taskId], configIds: ["raw_mcp"], runsPerConfiguration: runs.length,
+  });
+  return loadLlmMetricsInput(options.outputPath);
+}
+
+for (const [taskId, pathKey] of [["repo-file-update", "FIXTURE_FILE_PATH"], ["repo-file-delete", "FIXTURE_DELETE_FILE_PATH"]]) {
+  test(`external ${taskId} runs can reuse README.md on different branches with a shared base`, async (t) => {
+    const runs = ["fixture-run-0", "fixture-run-1"].map((branch) => ({
+      FIXTURE_BRANCH: branch, FIXTURE_BASE_BRANCH: "main", [pathKey]: "README.md",
+    }));
+    const input = await runExternalFileTask(t, taskId, runs);
+    assert.deepEqual(input.taskResults.map((result) => result.outcome), ["completed", "completed"]);
+  });
+}
+
+test("external file updates reject the same path on the same branch", async (t) => {
+  const target = { FIXTURE_BRANCH: "fixture-run-0", FIXTURE_FILE_PATH: "README.md" };
+  await assert.rejects(runExternalFileTask(t, "repo-file-update", [target, target]), /Duplicate fixture target/);
+});
+
+test("external changed files use the base branch when the head is absent", async (t) => {
+  const input = await runExternalFileTask(t, "pull-add-review-comment", [
+    { FIXTURE_PULL_NUMBER: 1, FIXTURE_BASE_BRANCH: "base-0", FIXTURE_CHANGED_FILE: "README.md" },
+    { FIXTURE_PULL_NUMBER: 2, FIXTURE_BASE_BRANCH: "base-1", FIXTURE_CHANGED_FILE: "README.md" },
+  ]);
+  assert.deepEqual(input.taskResults.map((result) => result.outcome), ["completed", "completed"]);
+});
+
+test("external changed files reject duplicate paths on the same normalized base", async (t) => {
+  await assert.rejects(runExternalFileTask(t, "pull-add-review-comment", [
+    { FIXTURE_PULL_NUMBER: 1, FIXTURE_BASE_BRANCH: "main", FIXTURE_CHANGED_FILE: "README.md" },
+    { FIXTURE_PULL_NUMBER: 2, FIXTURE_BASE_BRANCH: " Main ", FIXTURE_CHANGED_FILE: "readme.md" },
+  ]), /Duplicate fixture target FIXTURE_CHANGED_FILE/);
+});

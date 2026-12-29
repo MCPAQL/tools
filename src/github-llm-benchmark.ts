@@ -1040,15 +1040,18 @@ function claimExternalTargets(task: GitHubBenchmarkTask, variables: Record<strin
     FIXTURE_ISSUE_TITLE: "title", FIXTURE_PULL_TITLE: "title",
   };
   if (task.expectedOperation === "create_pull_request") types.FIXTURE_BASE_BRANCH = "branch";
+  const normalize = (value: string) => value.trim().toLowerCase();
+  // An empty branch groups files that implicitly target the repository default.
+  const fileBranch = normalize(variables.FIXTURE_BRANCH ?? variables.FIXTURE_BASE_BRANCH ?? "");
   const targets = new Set<string>();
   for (const [key, type] of Object.entries(types)) {
     if (variables[key] === undefined) continue;
-    const value = variables[key].trim().toLowerCase();
+    const value = normalize(variables[key]);
     if (!value) throw new Error(`Empty fixture target ${key}.`);
     if (["number", "review", "release"].includes(type) && !/^[1-9]\d*$/.test(value)) {
       throw new Error(`Invalid GitHub fixture ID ${key}.`);
     }
-    const target = `${type}:${value}`;
+    const target = type === "file" ? `file:${fileBranch}:${value}` : `${type}:${value}`;
     if (claimed.has(target)) throw new Error(`Duplicate fixture target ${key} for task ${task.id}.`);
     targets.add(target);
   }
