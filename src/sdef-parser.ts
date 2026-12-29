@@ -245,7 +245,7 @@ function parseProperty(node: XmlNode): SdefProperty {
   const access = accessStr === "r" ? "r" : accessStr === "w" ? "w" : "rw";
 
   return {
-    name: attr(node, "name"),
+    name: attr(node, "name").trim(),
     code: attr(node, "code"),
     type: attr(node, "type", "text"),
     description: attr(node, "description"),
@@ -256,19 +256,43 @@ function parseProperty(node: XmlNode): SdefProperty {
 function parseClassElement(node: XmlNode): SdefElement {
   const accessStr = attr(node, "access", "rw");
   return {
-    type: attr(node, "type"),
+    type: attr(node, "type").trim(),
     access: accessStr === "r" ? "r" : accessStr === "w" ? "w" : "rw",
   };
 }
 
-function parseClass(node: XmlNode): SdefClass {
+function parseClassMembers(parts: XmlNode[]): Pick<SdefClass, "properties" | "elements"> {
+  // The parent comes first, followed by its extensions in document order.
+  const properties = new Map<string, SdefProperty>();
+  const elements = new Map<string, SdefElement>();
+  for (const part of parts) {
+    for (const child of part.children) {
+      if (child.tag === "property") {
+        const property = parseProperty(child);
+        const key = property.name.toLowerCase();
+        if (key && !properties.has(key)) properties.set(key, property);
+      } else if (child.tag === "element") {
+        const element = parseClassElement(child);
+        const key = element.type.toLowerCase();
+        if (key && !elements.has(key)) elements.set(key, element);
+      }
+    }
+  }
+  return { properties: [...properties.values()], elements: [...elements.values()] };
+}
+
+function parseClass(node: XmlNode, pending: Map<string, XmlNode[]>): SdefClass {
+  const name = attr(node, "name").trim();
+  const key = name.toLowerCase();
+  const parts = [node, ...(pending.get(key) ?? [])];
+  // Attach each extension once, even if later suites repeat the class name.
+  pending.delete(key);
   return {
-    name: attr(node, "name"),
+    name,
     code: attr(node, "code"),
     description: attr(node, "description"),
-    plural: attr(node, "plural") || simplePlural(attr(node, "name")),
-    properties: findChildren(node, "property").map(parseProperty),
-    elements: findChildren(node, "element").map(parseClassElement),
+    plural: attr(node, "plural") || simplePlural(name),
+    ...parseClassMembers(parts),
   };
 }
 
@@ -319,20 +343,65 @@ function parseEnumeration(node: XmlNode): SdefEnumeration {
   };
 }
 
-function parseSuite(node: XmlNode): SdefSuite {
+function parseSuite(node: XmlNode, extensions: Map<string, XmlNode[]>): SdefSuite {
   return {
     name: attr(node, "name"),
     code: attr(node, "code"),
     description: attr(node, "description"),
-    // class-extension nodes (which add properties to an existing class via `extends`)
-    // are intentionally excluded here; merging into parent classes is not yet supported.
     classes: findChildren(node, "class")
-      .concat(findChildren(node, "class-extension"))
-      .map(parseClass)
+      .map((cls) => parseClass(cls, extensions))
       .filter((cls) => cls.name),
     commands: findChildren(node, "command").map(parseCommand),
     enumerations: findChildren(node, "enumeration").map(parseEnumeration),
   };
+}
+
+// Mail and other apps import these classes via XInclude. Recognize the system
+// dictionary without reading files or URLs supplied by the input XML.
+const COCOA_STANDARD_CLASSES = new Map([
+  ["application", "capp"],
+  ["document", "docu"],
+  ["window", "cwin"],
+]);
+
+function importsCocoaStandard(suite: XmlNode): boolean {
+  return findChildren(suite, "xi:include").some((include) =>
+    /^file:\/\/(?:localhost)?\/System\/Library\/ScriptingDefinitions\/CocoaStandard\.sdef$/.test(attr(include, "href")),
+  );
+}
+
+function parseSuites(nodes: XmlNode[]): SdefSuite[] {
+  // Collect across the whole dictionary before visiting any parent class.
+  const extensions = new Map<string, XmlNode[]>();
+  for (const suite of nodes) {
+    for (const extension of findChildren(suite, "class-extension")) {
+      const target = attr(extension, "extends").trim().toLowerCase();
+      if (!target) continue;
+      const parts = extensions.get(target) ?? [];
+      parts.push(extension);
+      extensions.set(target, parts);
+    }
+  }
+
+  const suites = nodes.map((node) => parseSuite(node, extensions));
+  if (!extensions.size) return suites;
+
+  // Explicit classes have consumed their extensions. Keep local members of
+  // imported classes in the importing suite and ignore other orphan targets.
+  const standardIndex = nodes.findIndex(importsCocoaStandard);
+  if (standardIndex === -1) return suites;
+  for (const [name, parts] of extensions) {
+    const code = COCOA_STANDARD_CLASSES.get(name);
+    if (!code) continue;
+    suites[standardIndex].classes.push({
+      name,
+      code,
+      description: attr(parts[0], "description"),
+      plural: simplePlural(name),
+      ...parseClassMembers(parts),
+    });
+  }
+  return suites;
 }
 
 function appBundleName(filePath: string): string | undefined {
@@ -367,7 +436,7 @@ export function parseSdefXml(xml: string, source = "unknown", appName?: string):
     || attr(root, "title").trim()
     || path.basename(source).replace(/\.sdef$/i, "").trim()
     || "unknown";
-  const suites = findChildren(root, "suite").map(parseSuite);
+  const suites = parseSuites(findChildren(root, "suite"));
 
   return { application, suites };
 }
