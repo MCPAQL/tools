@@ -1,4 +1,4 @@
-import { parseArgs } from "./shared.js";
+import { parseArgs, writeJsonFile } from "./shared.js";
 import { runConformanceValidation } from "./conformance.js";
 
 async function main(): Promise<void> {
@@ -7,7 +7,7 @@ async function main(): Promise<void> {
   const schemaRoot = args["schema-root"];
 
   if (!command || !schemaRoot) {
-    throw new Error("Usage: mcpaql-conformance --command <command> --schema-root <spec/schemas> [--args '<json-array>'] [--cwd <dir>]");
+    throw new Error("Usage: mcpaql-conformance --command <command> --schema-root <spec/schemas> [--args '<json-array>'] [--cwd <dir>] [--report <path>]");
   }
 
   const report = await runConformanceValidation({
@@ -19,7 +19,9 @@ async function main(): Promise<void> {
     },
   });
 
+  await writeJsonFile(args.report ?? "conformance-report.json", report);
   console.log(JSON.stringify(report, null, 2));
+  if (!report.passed) process.exitCode = 1;
 }
 
 main().catch((error: unknown) => {

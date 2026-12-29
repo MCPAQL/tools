@@ -159,11 +159,17 @@ export interface DifferentialReport {
   operations: DiffOperationResult[];
 }
 
+export type ConformanceCheck = {
+  name: string;
+  detail: string;
+} & (
+  | { status: "pass"; passed: true }
+  | { status: "fail"; passed: false }
+  | { status: "na"; passed: null }
+);
+
 export interface ConformanceReport {
   passed: boolean;
-  checks: Array<{
-    name: string;
-    passed: boolean;
-    detail: string;
-  }>;
+  summary: { passed: number; failed: number; na: number };
+  checks: ConformanceCheck[];
 }
