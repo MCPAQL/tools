@@ -59,12 +59,13 @@ export function redactUrlUserinfo(value: string, replacement = "<redacted>@"): s
   return value.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/?#\s]+@/gi, "$1" + replacement);
 }
 
-const SECRET_NAME = /token|secret|password|passwd|api[-_]?key|access[-_]?key|private[-_]?key|bearer|credential|authorization|(?:^|[-_])auth$/i;
+const SECRET_NAME = /token|secret|password|passwd|api[-_]?key|access[-_]?key|private[-_]?key|bearer|credential|authorization|(?:^|[-_])auth(?:$|[-_])/i;
+const NON_SECRET_AUTH_FLAG = /^(?:no[-_]auth|auth[-_](?:mode|type|method|provider|scheme|url|endpoint|port|host|domain|region|flow|scopes?|timeout))$/i;
 
 function isSecretFlag(word: string): boolean {
   if (/^-k$/i.test(word)) return true;
   const name = /^--?([\w-]+)$/.exec(word)?.[1];
-  return !!name && !/^no[-_]auth$/i.test(name) && SECRET_NAME.test(name);
+  return !!name && !NON_SECRET_AUTH_FLAG.test(name) && SECRET_NAME.test(name);
 }
 
 function redactLaunchWord(word: string, previous: string, inCommand: boolean): string {

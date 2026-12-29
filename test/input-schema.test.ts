@@ -35,6 +35,53 @@ test("modern $ref siblings narrow numeric bounds and enums while overriding anno
   assert.deepEqual(inputSchema, original);
 });
 
+test("numeric backreferences stay local to a sibling pattern after a referenced capture", () => {
+  const { code } = params({
+    $defs: { Code: { type: "string", pattern: "(x)" } },
+    properties: { code: { $ref: "#/$defs/Code", pattern: "^(a)\\1x$" } },
+  });
+  const pattern = new RegExp(code.pattern!);
+  assert.ok(pattern.test("aax"));
+  assert.ok(!pattern.test("abx"));
+});
+
+test("referenced and sibling patterns can reuse a named capture independently", () => {
+  const { code } = params({
+    $defs: { Code: { type: "string", pattern: "(?<g>a)\\k<g>" } },
+    properties: { code: { $ref: "#/$defs/Code", pattern: "(?<g>b)\\k<g>" } },
+  });
+  const pattern = new RegExp(code.pattern!);
+  assert.ok(pattern.test("aabb"));
+  assert.ok(pattern.test("bb-aa"));
+  assert.ok(!pattern.test("aab"));
+  assert.ok(!pattern.test("abb"));
+});
+
+test("pattern intersection counts captures inside assertions and skips classes and escapes", () => {
+  const { code } = params({
+    properties: {
+      code: {
+        type: "string",
+        allOf: [{ pattern: /[(](?=(x))/.source }, { pattern: /(?<=\()(?<letter>x)/.source }],
+        pattern: /^\(x(a)(b)\2\1\\1$/.source,
+      },
+    },
+  });
+  const pattern = new RegExp(code.pattern!);
+  assert.ok(pattern.test("(xabba\\1"));
+  assert.ok(!pattern.test("(xabaa\\1"));
+});
+
+test("other patterns cannot turn legacy escapes into backreferences", () => {
+  const { code } = params({
+    $defs: { Code: { type: "string", pattern: "(?<g>a)" } },
+    properties: { code: { $ref: "#/$defs/Code", pattern: "^(a)\\1\\8\\2\\k<g>$" } },
+  });
+  const pattern = new RegExp(code.pattern!);
+  assert.ok(pattern.test("aa8\x02k<g>"));
+  assert.ok(!pattern.test("aa8aa"));
+});
+
 test("Draft-07 ignores $ref siblings and an explicit modern dialect also applies to definitions", () => {
   const schema = {
     definitions: { A: { type: "integer", minimum: 5, description: "base" } },

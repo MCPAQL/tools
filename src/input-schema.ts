@@ -42,6 +42,43 @@ function localTarget(root: InputSchema, ref: string) {
 
 type ParamSchema = Pick<DiscoveryParam, "type" | "description" | "default" | "minimum" | "maximum" | "enum" | "pattern" | "format">;
 
+// Consume classes and escapes as units. Only plain "(" and "(?<name>" open captures
+// (in particular, "(?<=" and "(?<!" open lookbehinds).
+const PATTERN_TOKEN = /\[(?:\\.|[^\\\]])*\]?|\\[1-9]\d*|\\k<|\\.|\(\?<(?![=!])|\((?!\?)/gs;
+
+function shiftDecimalEscape(digits: string, captures: number, offset: number): string {
+  const group = Number(digits);
+  if (group <= captures) return "\\" + (offset + group);
+
+  // In non-Unicode regexes, an out-of-range reference is an octal escape or a literal
+  // 8 or 9. Hex keeps it separate from adjacent references as the group count grows.
+  const octal = /^(?:[1-3][0-7]{0,2}|[4-7][0-7]?)/.exec(digits)?.[0];
+  const value = octal ? parseInt(octal, 8) : digits.charCodeAt(0);
+  return `\\x${value.toString(16).padStart(2, "0")}${digits.slice(octal?.length ?? 1)}`;
+}
+
+function intersectPatterns(patterns: Set<string>): string {
+  let offset = 0;
+  const searches = [...patterns].map((pattern, index) => {
+    // Count the entire pattern first, since a backreference can precede its group.
+    const tokens: string[] = pattern.match(PATTERN_TOKEN) ?? [];
+    const captures = tokens.filter((token) => token.startsWith("(")).length;
+    if (!tokens.includes("(?<") && pattern.includes("\\k")) {
+      // Without local named groups, \k is a literal even if another pattern has names.
+      pattern = pattern.replace(/\\./gs, (escape) => escape === "\\k" ? "\\x6b" : escape);
+    }
+    const source = pattern.replace(PATTERN_TOKEN, (token) => {
+      if (token === "(?<" || token === "\\k<") return token + `p${index}_`;
+      if (/^\\[1-9]/.test(token)) return shiftDecimalEscape(token.slice(1), captures, offset);
+      return token;
+    });
+    offset += captures;
+    // Each JSON Schema pattern may match anywhere in the string.
+    return `(?=[\\s\\S]*(?:${source}))`;
+  });
+  return "^" + searches.join("");
+}
+
 /** Project the constraints representable in a discovery parameter. Keep the original schema in raw_capture. */
 export function resolveParamSchema(entry: Schema, root: InputSchema): ParamSchema {
   const result: Partial<ParamSchema> = {};
@@ -88,8 +125,7 @@ export function resolveParamSchema(entry: Schema, root: InputSchema): ParamSchem
   }
 
   visit(entry, 0);
-  // JSON Schema patterns search anywhere in the string. Require each search to succeed independently.
   if (patterns.size === 1) result.pattern = [...patterns][0];
-  if (patterns.size > 1) result.pattern = "^" + [...patterns].map((pattern) => `(?=[\\s\\S]*(?:${pattern}))`).join("");
+  if (patterns.size > 1) result.pattern = intersectPatterns(patterns);
   return { ...result, type: result.type ?? "object" };
 }

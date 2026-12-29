@@ -31,6 +31,20 @@ test("secret flags mask dash-prefixed, quoted and short-option credentials acros
   }
 });
 
+test("credential-bearing auth flags redact their values and warn even without a known token prefix", () => {
+  for (const flag of [
+    "--auth-header", "--auth-token", "--auth-key", "--auth-secret", "--auth-cookie",
+    "--auth-basic", "--auth-value", "--basic-auth", "--auth", "--proxy_auth_header",
+  ]) {
+    const { redacted, warnings, serialized } = capture({ args: [flag, "Bearer private-value"] });
+    assert.deepEqual(redacted.args, [flag, "<redacted>"]);
+    assert.ok(!serialized.includes("private-value"));
+    assert.deepEqual(warnings.map((w) => w.code), ["LAUNCH_CONFIG_REDACTED"]);
+  }
+  assert.equal(capture({ command: 'server --auth-header="Bearer private-value"' }).redacted.command,
+    "server --auth-header=<redacted>");
+});
+
 test("URL credentials end at the final authority @ and leave paths and queries alone", () => {
   const { redacted, serialized } = capture({
     command: "server --db postgres://u:p@ss@h/db --url=https://tok123@host",
@@ -56,6 +70,8 @@ test("boolean flags, auth lookalikes, Docker settings and relative paths survive
   const args = [
     "--no-auth", "/srv/data", "--auth-mode", "basic", "--author", "me", "--oauth-port", "3000",
     "--auth-mode=none", "--author=me", "--oauth-port=4000", "-e", "MODE=fast",
+    ...["type", "method", "provider", "scheme", "url", "endpoint", "port", "host", "domain",
+      "region", "flow", "scope", "scopes", "timeout"].flatMap((name) => ["--auth-" + name, "value"]),
   ];
   const command = "docker run  -e MODE=fast --env REGION=us image " + args.join(" ");
   const env = { PASSWORD: "${env:SOURCE_PASSWORD}" };
