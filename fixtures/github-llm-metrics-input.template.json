@@ -54,7 +54,8 @@
     ],
     "fixtures": [
       "fixtures/github-llm-benchmark-tasks.json",
-      "artifacts/github-llm-benchmark/fixtures/setup.json"
+      "artifacts/github-llm-benchmark/fixtures/setup.json",
+      "artifacts/github-llm-benchmark/fixtures/teardown.json"
     ]
   },
   "taskResults": [],

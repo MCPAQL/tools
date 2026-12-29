@@ -38,17 +38,9 @@ The coordinator should confirm the exact Claude model string before the run. Rec
 
 ## Disposable Repository Setup
 
-Use a private or throwaway repository. The live run should create fixtures only inside that repository:
+Use an initialized, disposable repository with Issues enabled, a default branch, a visible collaborator, and a reviewer other than the token owner. Enable squash merging for the merge task. Allow the benchmark token to manage issues, labels, pull requests, reviews, contents, refs and releases. Keep production repositories out of its scope. Check repository automation before running. Creating refs, pull requests and published prereleases may trigger workflows or notifications.
 
-- Labels: `benchmark`, `bug`, `documentation`, `needs-review`
-- At least one repository collaborator visible to the benchmark token
-- Issues for read/update/comment/close/reopen flows
-- A branch and pull request for PR-review flows
-- A pending pull request review for the review-comment and review-submit flows
-- A GitHub Release for the tag used by release lookup flows; a bare Git tag is not sufficient for `get_release_by_tag`
-- At least one discussion or project task only if those operations are confirmed available in the adapter schema
-
-Do not run against MCPAQL production repositories.
+The runner provisions GitHub resources through the repository REST API using the same token as MCP. It takes a snapshot of the default branch commit for new refs. Each PR has its own base and head branches, including merge and update tasks. File tasks use unique paths on their own branches. The runner creates labels, pending reviews, release tags and releases as required. Repository-wide read tasks still see the shared disposable repository.
 
 ## Task Manifest
 
@@ -67,11 +59,15 @@ Use `fixtures/github-llm-benchmark-tasks.json` as the canonical task list for th
 
 Run each task at least 10 times for each configuration.
 
-The manifest also declares `fixtureIsolation.policy: fresh_per_task_config_run`. Treat that as mandatory: every task/configuration/run tuple must receive a fresh fixture allocation or a reset to its pre-run state before the model starts.
+The runner enforces `fixtureIsolation.policy: fresh_per_task_config_run`. By default it provisions each selected task, configuration and zero-based run immediately before prompting. Each allocation has a readable `fixtureId`, a namespace derived from the live start time (fixed in dry runs), scoped names, GitHub IDs, prompt variables, owned resources and a `ready` or `error` status. Reset establishes required conditions such as closed issues, changes on a PR base or a pending review. Failed setup skips the model and tool calls for that tuple, writes an error log and leaves scoring fields unmeasured.
 
-For mutation tasks, never reuse a target that may have been closed, deleted, merged, relabeled, assigned, submitted as a pending review, or otherwise changed by an earlier repeat. Create per-run fixture IDs such as `${TASK_ID}-${CONFIG_ID}-${RUN_INDEX}`, record them in `artifacts/github-llm-benchmark/fixtures/setup.json`, and tear them down after report generation. If fixture reset fails, mark that run `error` and do not continue collecting results against dirty state.
+Live runs checkpoint `fixtures/setup.json` before each prompt. Dry runs write the same format at the end. The runner uses the allocation directly, then writes metrics input and the JSON and Markdown reports before best-effort cleanup. It also attempts cleanup if the run aborts. Inspect `fixtures/teardown.json` for the error count and per-allocation resource results. The runner closes issues and PRs, discards pending reviews and deletes disposable branches (including their files), labels, releases and tags. Submitted reviews remain with archived PRs. For model-created issues and PRs, cleanup matches the exact allocated title and excludes pre-existing numbers. Check for off-target model writes or interrupted requests in the disposable repository before discarding it.
 
-Each fixture allocation may also include a task-specific `completionVerifier` tool call, either shared or keyed by `raw_mcp` / `mcpaql_adapted`. Live runs are marked `completed` only after the model uses the expected first tool, receives no final tool error, and this verifier confirms the requested disposable-repository state. If no verifier is provided, the live runner records the task as non-completed so aggregate turns/tokens are not inflated by a wrong-but-successful tool call. Dry-run mode is exempt because it validates artifact shape only.
+For externally managed fixtures only, pass `--fixtures <setup.json>`. Provide an `allocations` array with exact `taskId`, `configId`, `runIndex` and `variables` for every mutation. The coordinator owns setup, reset and teardown in this mode. The runner rejects duplicate mutation targets. Managed artifacts can be replayed offline. Live runs reject synthetic and previously managed setups.
+
+### Completion checks
+
+Live completion still requires the correct first tool, no final tool error and a successful `completionVerifier`. Supply the verifier on the manifest task for automatic setup or on the allocation for external setup. A verifier can be shared or keyed by `raw_mcp` and `mcpaql_adapted`. Managed verifier arguments accept the same placeholders as prompts, including numeric IDs in nested arguments. For example, a raw issue verifier can use `"issue_number": "${FIXTURE_ISSUE_NUMBER}"` and check the response with `expectedTextIncludes`. The canonical manifest leaves these checks to the coordinator. Tasks without a verifier cannot score as completed in live runs. Dry runs validate artifact shape only.
 
 ## Raw Data Layout
 
@@ -136,7 +132,7 @@ Per task/config/run:
 - `outcome`: `completed` only when the task reached the specified end state in the disposable repository. Use `failed`, `gave_up`, or `error` otherwise.
 - `turnsToCompletion`: count model/tool cycles until completion. Leave null for non-completed runs unless a failure turn count is needed for debugging.
 - `tokensToCompletion`: cumulative prompt + completion + tool-definition tokens for completed runs.
-- `inducedError.injected`: true for tasks whose manifest entry has `inducedError.enabled`.
+- `inducedError.injected` records whether the runner actually injected an error. A setup failure leaves it false.
 - `inducedError.recoveredWithinTwoTurns`: true only if the model corrects the injected bad-argument response within two additional tool-call turns.
 
 The aggregate report intentionally computes turn/token averages over completed tasks only.
@@ -184,29 +180,17 @@ npm run parity -- \
 
 The command above validates the report generator only. It is not a benchmark run.
 
-After tools#30 or a manual coordinator setup creates fresh disposable fixtures for every task/configuration/run tuple, capture live task results with:
+After checking the environment and configuring completion verifiers, run the live benchmark in a fresh artifact directory. Omit `--fixtures` for automatic isolation.
 
 ```bash
 npm run github-llm-benchmark -- \
   --manifest fixtures/github-llm-benchmark-tasks.json \
-  --fixtures artifacts/github-llm-benchmark/fixtures/setup.json \
   --artifact-root artifacts/github-llm-benchmark \
-  --output artifacts/github-llm-benchmark/metrics-input.json \
   --runs 10 \
-  --model "$ANTHROPIC_MODEL" \
-  --model-version "$ANTHROPIC_MODEL_VERSION"
+  --model "$ANTHROPIC_MODEL"
 ```
 
-The `--fixtures` file is the fixture-allocation handoff for tools#30. The live runner consumes fixture variables and raw fixture paths from that file, but it does not create, reset, or tear down disposable GitHub state.
-
-Once the live runner captures real task results into `artifacts/github-llm-benchmark/metrics-input.json`, normalize the final reports with:
-
-```bash
-npm run parity -- \
-  --llm-metrics-input artifacts/github-llm-benchmark/metrics-input.json \
-  --llm-metrics-report artifacts/github-llm-benchmark/llm-metrics.json \
-  --llm-summary artifacts/github-llm-benchmark/llm-metrics.md
-```
+The default metrics input path is `<artifact-root>/metrics-input.json`. The runner writes `llm-metrics.json` and `llm-metrics.md` in the same artifact root. Use a different root for each invocation to keep transcripts and fixture records separate.
 
 Then generate the required task-type aggregate report:
 
@@ -218,34 +202,4 @@ node scripts/summarize-github-llm-task-types.mjs \
   artifacts/github-llm-benchmark/task-type-aggregates.md
 ```
 
-## Current Blocker
-
-As of this live-runner implementation pass, the local environment did not expose the required Anthropic model/API inputs, disposable GitHub token/repository inputs, raw MCP command, adapter paths, or `GITHUB_TOOLSETS`. GitHub CLI auth was present, but the benchmark runner needs explicit live benchmark environment variables and a fixture allocation file.
-
-Next command for the coordinator after credentials, adapter paths, model metadata, and disposable fixture allocation are available:
-
-```bash
-ANTHROPIC_API_KEY=... \
-ANTHROPIC_MODEL=... \
-ANTHROPIC_MODEL_VERSION=... \
-GITHUB_PERSONAL_ACCESS_TOKEN=... \
-GITHUB_BENCHMARK_OWNER=... \
-GITHUB_BENCHMARK_REPO=... \
-GITHUB_BENCHMARK_ASSIGNEE=... \
-GITHUB_BENCHMARK_REVIEWER=... \
-MCPAQL_GITHUB_ADAPTER_SERVER=... \
-MCPAQL_GITHUB_ADAPTER_SCHEMA=... \
-MCPAQL_GITHUB_ADAPTER_PROVENANCE=... \
-RAW_GITHUB_MCP_COMMAND=... \
-GITHUB_TOOLSETS=default,actions,labels,git \
-npm run github-llm-benchmark -- \
-  --manifest fixtures/github-llm-benchmark-tasks.json \
-  --fixtures artifacts/github-llm-benchmark/fixtures/setup.json \
-  --artifact-root artifacts/github-llm-benchmark \
-  --output artifacts/github-llm-benchmark/metrics-input.json \
-  --runs 10 \
-  --model "$ANTHROPIC_MODEL" \
-  --model-version "$ANTHROPIC_MODEL_VERSION"
-```
-
-Keep the normalization and task-type aggregate commands as the final report-generation steps after the live runner finishes.
+The task-type summary uses the saved report and requires no live fixtures. Review setup errors, cleanup failures and unverified outcomes before interpreting the metrics.

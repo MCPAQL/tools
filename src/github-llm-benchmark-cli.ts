@@ -9,9 +9,9 @@ const USAGE = `Usage:
 
 Options:
   --manifest <json>         Task manifest. Default: fixtures/github-llm-benchmark-tasks.json
-  --output <json>           Metrics input JSON. Default: artifacts/github-llm-benchmark/metrics-input.json
+  --output <json>           Metrics input JSON. Default: <artifact-root>/metrics-input.json
   --artifact-root <dir>     Raw artifact root. Default: artifacts/github-llm-benchmark
-  --fixtures <json>         Optional fixture allocation/setup JSON from the future tools#30 lane
+  --fixtures <json>         Use externally managed allocations instead of automatic setup and cleanup
   --runs <number>           Runs per task/configuration. Default: manifest runCountPerConfiguration
   --tasks <ids>             Comma-separated task ids to run
   --task-limit <number>     Run only the first N selected tasks
@@ -23,7 +23,7 @@ Options:
   --max-tokens <number>     Max output tokens per model call. Default: 1024
   --max-turns <number>      Max model turns per task run. Default: 6
   --label <text>            Label written into metrics input
-  --dry-run                 Use mocked model and MCP clients; writes synthetic shape-validation data only
+  --dry-run                 Use offline GitHub, model and MCP clients for synthetic data only
   --help                    Show this help
 `;
 
@@ -66,8 +66,8 @@ async function main(): Promise<void> {
   }
 
   const manifestPath = resolve(arg("manifest") ?? "fixtures/github-llm-benchmark-tasks.json");
-  const outputPath = resolve(arg("output") ?? "artifacts/github-llm-benchmark/metrics-input.json");
   const artifactRoot = arg("artifact-root") ?? "artifacts/github-llm-benchmark";
+  const outputPath = resolve(arg("output") ?? `${artifactRoot}/metrics-input.json`);
   const fixtureInputPath = arg("fixtures");
   const tasks = arg("tasks");
   const dryRun = process.argv.includes("--dry-run");

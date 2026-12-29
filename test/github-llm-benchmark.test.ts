@@ -4,6 +4,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { runGitHubLlmBenchmark } from "../src/github-llm-benchmark.js";
 import { buildLlmMetricsReport, loadLlmMetricsInput } from "../src/parity/llm-metrics.js";
@@ -312,6 +313,86 @@ test("GitHub LLM benchmark closes connected live clients when later setup fails"
       throw error;
     }
   });
+});
+
+test("live runner checkpoints GitHub IDs before model calls and binds the verifier to the same issue", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "github-llm-benchmark-managed-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const manifestPath = path.join(root, "manifest.json");
+  const setup = path.join(root, "fixtures", "setup.json");
+  await writeFile(manifestPath, JSON.stringify({
+    suite: "github-mcp",
+    fixtureIsolation: { policy: "fresh_per_task_config_run" },
+    tasks: [{
+      id: "issue-close", mutation: true, requiresFixture: ["open_issue"],
+      prompt: "Close issue ${FIXTURE_ISSUE_NUMBER}.",
+      expectedFirstTool: { rawMcp: "update_issue_state", mcpaqlAdapted: "mcp_aql_update" },
+      expectedOperation: "issue_write",
+      completionVerifier: {
+        raw_mcp: {
+          toolName: "issue_read",
+          arguments: { owner: "${GITHUB_BENCHMARK_OWNER}", issue_number: "${FIXTURE_ISSUE_NUMBER}" },
+          expectedTextIncludes: "closed",
+        },
+      },
+    }],
+  }));
+  t.mock.method(Client.prototype, "connect", async () => {});
+  const close = t.mock.method(Client.prototype, "close", async () => {});
+  t.mock.method(Client.prototype, "listTools", async () => ({
+    tools: ["update_issue_state", "issue_read"].map((name) => ({ name, inputSchema: { type: "object" } })),
+  }));
+  const calls: unknown[] = [];
+  t.mock.method(Client.prototype, "callTool", async (request: unknown) => {
+    calls.push(request);
+    return { content: [{ type: "text", text: "closed" }] };
+  });
+  const repo = "https://api.github.com/repos/owner/disposable";
+  let created = 0;
+  let archived = false;
+  const prompts: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: URL | string, init: RequestInit) => {
+    if (String(url) === `${repo}/issues` && init.method === "POST") {
+      if (++created === 2) return new Response("fake-github-secret", { status: 403 });
+      return Response.json({ number: 712, state: "open" });
+    }
+    if (String(url) === `${repo}/issues/712` && init.method === "PATCH") {
+      await stat(path.join(root, "llm-metrics.json"));
+      archived = true;
+      return Response.json({ state: "closed" });
+    }
+    if (String(url).endsWith("/messages/count_tokens")) return Response.json({ input_tokens: 10 });
+    assert.equal(String(url), "https://api.anthropic.com/v1/messages");
+    const { allocations } = JSON.parse(await readFile(setup, "utf8"));
+    assert.equal(allocations[0].variables.FIXTURE_ISSUE_NUMBER, 712);
+    prompts.push(JSON.parse(String(init.body)).messages[0].content);
+    const block = prompts.length === 1
+      ? { type: "tool_use", id: "call", name: "update_issue_state", input: { issue_number: 712 } }
+      : { type: "text", text: "Done" };
+    return Response.json({ content: [block], usage: { input_tokens: 10, output_tokens: 5 } });
+  });
+  await withEnv({
+    ANTHROPIC_API_KEY: "fake-anthropic-secret", GITHUB_PERSONAL_ACCESS_TOKEN: "fake-github-secret",
+    GITHUB_BENCHMARK_OWNER: "owner", GITHUB_BENCHMARK_REPO: "disposable",
+    GITHUB_BENCHMARK_ASSIGNEE: "test", GITHUB_BENCHMARK_REVIEWER: "test",
+    RAW_GITHUB_MCP_COMMAND: "false", GITHUB_TOOLSETS: "all",
+  }, async () => {
+    const input = await runGitHubLlmBenchmark({
+      manifestPath, outputPath: path.join(root, "metrics-input.json"), artifactRoot: root,
+      model: "mock-claude", configIds: ["raw_mcp"], runsPerConfiguration: 2,
+    });
+    assert.deepEqual(input.taskResults.map((r) => r.outcome), ["completed", "error"]);
+    assert.match(input.taskResults[1].notes!, /HTTP 403/);
+    assert.doesNotMatch(JSON.stringify(input) + await readFile(setup, "utf8"), /fake-.*-secret/);
+  });
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0], /owner\/disposable.*\nClose issue 712/);
+  assert.deepEqual(calls, [
+    { name: "update_issue_state", arguments: { issue_number: 712 } },
+    { name: "issue_read", arguments: { owner: "owner", issue_number: 712 } },
+  ]);
+  assert.equal(archived, true);
+  assert.equal(close.mock.callCount(), 1);
 });
 
 async function withEnv(vars: Record<string, string>, fn: () => Promise<void>): Promise<void> {

@@ -3,6 +3,9 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { deepRedact, withTimeout, writeJsonFile } from "./shared.js";
+import { FIXTURE_POLICY, GitHubBenchmarkFixtures } from "./github-llm-benchmark-fixtures.js";
+import { createGitHubFixtureClient, DryRunGitHubFixtureClient, type GitHubFixtureClient } from "./github-llm-benchmark-github.js";
+import { writeLlmMetricsMarkdownSummary, writeLlmMetricsReport } from "./parity/llm-metrics.js";
 import type {
   LlmMetricConfigId,
   LlmMetricConfiguration,
@@ -49,6 +52,7 @@ export interface GitHubLlmBenchmarkOptions {
   outputPath: string;
   artifactRoot?: string;
   fixtureInputPath?: string;
+  fixtureClient?: GitHubFixtureClient;
   dryRun?: boolean;
   runsPerConfiguration?: number;
   taskIds?: string[];
@@ -66,6 +70,7 @@ export interface GitHubLlmBenchmarkOptions {
 
 interface GitHubBenchmarkManifest {
   suite: string;
+  fixtureIsolation?: { policy: string };
   runCountPerConfiguration?: number;
   tasks: GitHubBenchmarkTask[];
 }
@@ -81,6 +86,8 @@ interface GitHubBenchmarkTask {
   expectedOperation: string;
   expectedRawMethod?: string | null;
   expectedAdaptedMethod?: string | null;
+  requiresFixture?: string[];
+  completionVerifier?: FixtureAllocation["completionVerifier"];
   mutation?: boolean;
   inducedError?: {
     enabled?: boolean;
@@ -90,12 +97,17 @@ interface GitHubBenchmarkTask {
 }
 
 interface FixtureInput {
+  policy?: string;
+  dryRun?: boolean;
+  managed?: boolean;
   variables?: Record<string, unknown>;
   allocations?: FixtureAllocation[];
   runs?: FixtureAllocation[];
 }
 
 interface FixtureAllocation {
+  status?: "ready" | "error";
+  error?: string;
   taskId?: string;
   configId?: LlmMetricConfigId;
   runIndex?: number;
@@ -195,13 +207,42 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
   const outputPath = options.outputPath;
   const runsPerConfiguration = options.runsPerConfiguration ?? manifest.runCountPerConfiguration ?? 1;
   const configIds = options.configIds ?? [...CONFIG_IDS];
+  if ((manifest.fixtureIsolation && manifest.fixtureIsolation.policy !== FIXTURE_POLICY) ||
+      (fixtureInput?.policy !== undefined && fixtureInput.policy !== FIXTURE_POLICY)) {
+    throw new Error(`Unsupported fixture isolation policy. Expected ${FIXTURE_POLICY}.`);
+  }
+  if (!dryRun && fixtureInput?.dryRun) throw new Error("Cannot use dry-run fixtures in a live benchmark.");
+  if (!dryRun && fixtureInput?.managed) throw new Error("Cannot reuse a managed fixture setup after teardown.");
+  if (!Number.isSafeInteger(runsPerConfiguration) || runsPerConfiguration < 1) throw new Error("Expected a positive run count.");
+  if (!configIds.length || new Set(configIds).size !== configIds.length) throw new Error("Expected unique configurations.");
   if (!dryRun) validateLiveEnvironment(configIds, options.model);
   const selectedTasks = selectTasks(manifest.tasks, options);
+  if (new Set(selectedTasks.map((task) => sanitizeFileStem(task.id).toLowerCase())).size !== selectedTasks.length) {
+    throw new Error("Benchmark task IDs must have distinct artifact paths.");
+  }
   const startedAt = options.startedAt ?? new Date().toISOString();
   const model = options.model ?? process.env.ANTHROPIC_MODEL ?? (dryRun ? "mock-claude-github-llm-runner" : "");
   if (!model) throw new Error("--model or ANTHROPIC_MODEL is required for live benchmark runs.");
 
   await ensureArtifactLayout(artifactRoot);
+  const owner = dryRun ? "DRY_RUN_GITHUB_BENCHMARK_OWNER" : requireEnv("GITHUB_BENCHMARK_OWNER");
+  const repo = dryRun ? "DRY_RUN_GITHUB_BENCHMARK_REPO" : requireEnv("GITHUB_BENCHMARK_REPO");
+  const fixtures = fixtureInput ? undefined : new GitHubBenchmarkFixtures(
+    options.fixtureClient ?? (dryRun
+      ? new DryRunGitHubFixtureClient()
+      : createGitHubFixtureClient(owner, repo, requireEnv("GITHUB_PERSONAL_ACCESS_TOKEN"))),
+    {
+      artifactRoot,
+      namespace: dryRun ? "dry-run" : startedAt,
+      repository: `${owner}/${repo}`,
+      assignee: dryRun ? "DRY_RUN_GITHUB_BENCHMARK_ASSIGNEE" : requireEnv("GITHUB_BENCHMARK_ASSIGNEE"),
+      dryRun,
+    },
+  );
+  const fixturePaths = [
+    options.manifestPath,
+    ...(fixtures ? [fixtures.setupPath, fixtures.teardownPath] : [options.fixtureInputPath!]),
+  ];
   const modelProvider = dryRun
     ? new DryRunModelProvider()
     : new AnthropicModelProvider({
@@ -225,6 +266,7 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
     const toolsByConfig = await buildAnthropicToolsByConfig(listedTools, configIds);
     const toolDefinitionTokensByConfig = await countToolDefinitionTokensByConfig(modelProvider, model, systemPrompt, toolsByConfig, configIds);
     const taskResults: LlmTaskResult[] = [];
+    const externalTargets = new Set<string>();
 
     for (const configId of configIds) {
       const configDir = configId === RAW_CONFIG_ID ? "raw-mcp" : "mcpaql-adapted";
@@ -232,18 +274,35 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
       for (const task of selectedTasks) {
         for (let runIndex = 0; runIndex < runsPerConfiguration; runIndex += 1) {
           const runId = `${task.id}-${configId}-${runIndex}`;
-          const allocation = findFixtureAllocation(fixtureInput, task.id, configId, runIndex, task.mutation === true);
+          const fileStem = sanitizeFileStem(runId);
+          const logPath = path.join(artifactRoot, configDir, "logs", `${fileStem}.json`);
+          const allocation: FixtureAllocation | undefined = fixtures
+            ? await fixtures.allocate(task, configId, runIndex)
+            : findFixtureAllocation(fixtureInput, task.id, configId, runIndex, task.mutation === true);
+          if (allocation?.status === "error") {
+            const failure: LlmTaskResult = {
+              taskId: task.id, taskName: task.id, configId, outcome: "error",
+              firstCallSuccess: null, turnsToCompletion: null, tokensToCompletion: null,
+              inducedError: { injected: false, finalOutcome: "not_measured" },
+              notes: `Fixture setup failed for ${runId}: ${allocation.error ?? "unavailable"}`,
+              rawDataPaths: { logs: [logPath], fixtures: fixturePaths },
+            };
+            await writeJsonFile(logPath, { ...failure, runIndex });
+            taskResults.push(failure);
+            continue;
+          }
           const variables = buildPromptVariables(task, configId, runIndex, runId, fixtureInput, allocation, dryRun);
-          const prompt = substitutePrompt(task.prompt, variables, dryRun);
+          if (fixtureInput && task.mutation) claimExternalTargets(task, variables, externalTargets);
+          const repository = `${variables.GITHUB_BENCHMARK_OWNER}/${variables.GITHUB_BENCHMARK_REPO}`;
+          const instruction = substitutePrompt(task.prompt, variables, dryRun);
+          const prompt = instruction.includes(repository) ? instruction : `Use repository ${repository}.\n${instruction}`;
           const unresolved = findUnresolvedPlaceholders(prompt);
           if (unresolved.length > 0) {
             throw new Error(`Task ${task.id} ${configId} run ${runIndex} has unresolved fixture variables: ${unresolved.join(", ")}.`);
           }
 
-          const fileStem = sanitizeFileStem(runId);
           const promptPath = path.join(artifactRoot, configDir, "prompts", `${fileStem}.txt`);
           const transcriptPath = path.join(artifactRoot, configDir, "transcripts", `${fileStem}.jsonl`);
-          const logPath = path.join(artifactRoot, configDir, "logs", `${fileStem}.json`);
           await writeFile(promptPath, prompt, "utf8");
 
           taskResults.push(await runOneTask({
@@ -255,12 +314,10 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
             transcriptPath,
             logPath,
             toolDefinitionsPath: toolDefinitionsPaths[configId],
-            fixturePaths: [
-              options.manifestPath,
-              ...(options.fixtureInputPath ? [options.fixtureInputPath] : []),
-              ...(allocation?.rawDataPaths?.fixtures ?? []),
-            ],
-            completionVerifier: resolveCompletionVerifier(allocation, configId),
+            fixturePaths: [...fixturePaths, ...(allocation?.rawDataPaths?.fixtures ?? [])],
+            completionVerifier: fixtures
+              ? bindVerifier(resolveCompletionVerifier(task, configId), variables, allocation?.variables)
+              : resolveCompletionVerifier(allocation, configId),
             client,
             tools: requireConfigValue(toolsByConfig, configId, "model tools"),
             modelProvider,
@@ -293,9 +350,9 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
         extra: {
           dryRun,
           maxTurns: options.maxTurns ?? DEFAULT_MAX_TURNS,
-          fixtureInputPath: options.fixtureInputPath,
+          fixtureInputPath: fixtures?.setupPath ?? options.fixtureInputPath,
           toolDefinitionTokenCounting: dryRun ? "mock-estimate" : "anthropic-count-tokens-minus-baseline",
-          fixtureAllocationContract: "Consumes optional variables/allocations from fixture setup output; fixture creation/reset is reserved for tools#30.",
+          fixtureIsolation: { policy: FIXTURE_POLICY, managed: !!fixtures },
         },
       },
       configurations: buildConfigurations(artifactRoot, configIds),
@@ -313,11 +370,7 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
           path.join(artifactRoot, "mcpaql-adapted", "prompts"),
         ],
         toolDefinitions: configIds.map((configId) => toolDefinitionsPaths[configId]),
-        fixtures: [
-          options.manifestPath,
-          ...(options.fixtureInputPath ? [options.fixtureInputPath] : []),
-          path.join(artifactRoot, "fixtures", "setup.json"),
-        ],
+        fixtures: fixturePaths,
       },
       taskResults,
       notes: dryRun
@@ -325,10 +378,18 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
         : "Live runner capture. Do not publish metrics until coordinator review confirms fixture isolation, raw transcripts, and generated reports are safe to cite.",
     };
 
+    await fixtures?.writeSetup();
     await writeJsonFile(outputPath, input);
+    const report = await writeLlmMetricsReport(path.join(artifactRoot, "llm-metrics.json"), input);
+    await writeLlmMetricsMarkdownSummary(path.join(artifactRoot, "llm-metrics.md"), report);
     return input;
   } finally {
     await closeClientsQuietly(clients);
+    try {
+      await fixtures?.writeSetup();
+    } finally {
+      await fixtures?.teardown();
+    }
   }
 }
 
@@ -898,7 +959,7 @@ function buildPromptVariables(
   dryRun: boolean,
 ): Record<string, string> {
   const values: Record<string, string> = {
-    ...allowedPromptEnvVariables(),
+    ...(dryRun ? {} : allowedPromptEnvVariables()),
     RUN_ID: runId,
     TASK_ID: task.id,
     CONFIG_ID: configId,
@@ -907,18 +968,7 @@ function buildPromptVariables(
   addVariables(values, fixtureInput?.variables);
   addVariables(values, allocation?.variables);
   if (dryRun) {
-    for (const key of [
-      "GITHUB_BENCHMARK_OWNER",
-      "GITHUB_BENCHMARK_REPO",
-      "GITHUB_BENCHMARK_ASSIGNEE",
-      "GITHUB_BENCHMARK_REVIEWER",
-      "FIXTURE_ISSUE_NUMBER",
-      "FIXTURE_PULL_NUMBER",
-      "FIXTURE_BRANCH",
-      "FIXTURE_COMMIT_SHA",
-      "FIXTURE_FILE_PATH",
-      "FIXTURE_TAG",
-    ]) {
+    for (const key of PROMPT_ENV_ALLOWLIST) {
       values[key] ??= `DRY_RUN_${key}`;
     }
   }
@@ -959,11 +1009,16 @@ function findFixtureAllocation(
   requireExact: boolean,
 ): FixtureAllocation | undefined {
   const allocations = [...(fixtureInput?.allocations ?? []), ...(fixtureInput?.runs ?? [])];
-  const exact = allocations.find((allocation) =>
+  const matches = allocations.filter((allocation) =>
     allocation.taskId === taskId &&
     allocation.configId === configId &&
     allocation.runIndex === runIndex
   );
+  if (matches.length > 1) throw new Error(`Duplicate fixture allocation for ${taskId} ${configId} run ${runIndex}.`);
+  const exact = matches[0];
+  if (exact?.status !== undefined && exact.status !== "ready" && exact.status !== "error") {
+    throw new Error(`Invalid fixture status for ${taskId} ${configId} run ${runIndex}.`);
+  }
   if (exact || !requireExact) {
     return exact ?? allocations.find((allocation) =>
       (!allocation.taskId || allocation.taskId === taskId) &&
@@ -974,8 +1029,37 @@ function findFixtureAllocation(
   throw new Error(`Mutable task "${taskId}" requires an exact fixture allocation for ${configId} run ${runIndex}.`);
 }
 
+// An exact tuple alone does not guarantee that a hand-written setup names distinct targets.
+function claimExternalTargets(task: GitHubBenchmarkTask, variables: Record<string, string>, claimed: Set<string>): void {
+  const types: Record<string, string> = {
+    FIXTURE_ISSUE_NUMBER: "number", FIXTURE_CLOSED_ISSUE_NUMBER: "number",
+    FIXTURE_PULL_NUMBER: "number", FIXTURE_MERGEABLE_PULL_NUMBER: "number",
+    FIXTURE_BRANCH: "branch", FIXTURE_LABEL: "label", FIXTURE_DOCUMENTATION_LABEL: "label",
+    FIXTURE_TAG: "tag", FIXTURE_RELEASE_ID: "release", FIXTURE_REVIEW_ID: "review",
+    FIXTURE_FILE_PATH: "file", FIXTURE_DELETE_FILE_PATH: "file", FIXTURE_CHANGED_FILE: "file",
+    FIXTURE_ISSUE_TITLE: "title", FIXTURE_PULL_TITLE: "title",
+  };
+  if (task.expectedOperation === "create_pull_request") types.FIXTURE_BASE_BRANCH = "branch";
+  const normalize = (value: string) => value.trim().toLowerCase();
+  // An empty branch groups files that implicitly target the repository default.
+  const fileBranch = normalize(variables.FIXTURE_BRANCH ?? variables.FIXTURE_BASE_BRANCH ?? "");
+  const targets = new Set<string>();
+  for (const [key, type] of Object.entries(types)) {
+    if (variables[key] === undefined) continue;
+    const value = normalize(variables[key]);
+    if (!value) throw new Error(`Empty fixture target ${key}.`);
+    if (["number", "review", "release"].includes(type) && !/^[1-9]\d*$/.test(value)) {
+      throw new Error(`Invalid GitHub fixture ID ${key}.`);
+    }
+    const target = type === "file" ? `file:${fileBranch}:${value}` : `${type}:${value}`;
+    if (claimed.has(target)) throw new Error(`Duplicate fixture target ${key} for task ${task.id}.`);
+    targets.add(target);
+  }
+  for (const target of targets) claimed.add(target);
+}
+
 function resolveCompletionVerifier(
-  allocation: FixtureAllocation | undefined,
+  allocation: Pick<FixtureAllocation, "completionVerifier"> | undefined,
   configId: LlmMetricConfigId,
 ): FixtureCompletionVerifier | undefined {
   const verifier = allocation?.completionVerifier;
@@ -988,6 +1072,30 @@ function resolveCompletionVerifier(
   return undefined;
 }
 
+/** Bind verifier templates to the same targets as the prompt, preserving numeric GitHub IDs. */
+function bindVerifier(
+  verifier: FixtureCompletionVerifier | undefined,
+  variables: Record<string, string>,
+  allocated: Record<string, unknown> | undefined,
+): FixtureCompletionVerifier | undefined {
+  if (!verifier) return undefined;
+  function bind(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(bind);
+    if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, bind(item)]));
+    if (typeof value !== "string") return value;
+    const exact = /^\$\{([A-Z0-9_]+)\}$/.exec(value);
+    if (exact && allocated?.[exact[1]] !== undefined) return allocated[exact[1]];
+    const resolved = substitutePrompt(value, variables, false);
+    if (findUnresolvedPlaceholders(resolved).length) throw new Error("Unresolved completion verifier variable.");
+    return resolved;
+  }
+  return {
+    ...verifier,
+    arguments: bind(verifier.arguments) as Record<string, unknown> | undefined,
+    expectedTextIncludes: verifier.expectedTextIncludes && String(bind(verifier.expectedTextIncludes)),
+  };
+}
+
 function isCompletionVerifier(value: unknown): value is FixtureCompletionVerifier {
   return isRecord(value) && typeof value.toolName === "string" && value.toolName.length > 0;
 }
@@ -995,7 +1103,7 @@ function isCompletionVerifier(value: unknown): value is FixtureCompletionVerifie
 function substitutePrompt(prompt: string, variables: Record<string, string>, dryRun: boolean): string {
   return prompt.replace(/\$\{([A-Z0-9_]+)\}/g, (match, key: string) => {
     if (variables[key] !== undefined) return variables[key];
-    return dryRun ? `DRY_RUN_${key}` : match;
+    return dryRun && !key.startsWith("FIXTURE_") ? `DRY_RUN_${key}` : match;
   });
 }
 
