@@ -98,6 +98,38 @@ The adapter replaces the discovery parameters with the template's parameters.
 For updates, supply `value` as text, an integer, a boolean or a real number.
 Send dates as ISO 8601 strings and lists or records as JSON-encoded text.
 
+### Design operations from a scripting dictionary
+
+Run the designer offline on a saved capture or a local dictionary. Choose one
+input. Omit `--out` to print the design as JSON.
+
+```sh
+npm run design-operations -- --sdef-parsed capture/sdef-parsed.json --out operations-design.json
+mcpaql-design-operations --sdef /path/to/App.sdef
+```
+
+The designer treats `application` as the collection root. It looks for command
+targets, domain collections and standalone records with at least three fields.
+It filters formatting and viewer state, deprecated classes and specializations
+that expose no distinct identity. Check `rationale.classes` for each decision.
+
+- `get_message` combines all readable properties. Above five fields, a second
+  `get_message_summary` selects up to five identifiers, labels, dates or status
+  fields. If none match, it uses the first three readable fields in dictionary order.
+- `list_accounts` and `list_mailbox_messages` return summary fields with a default
+  limit of 50. A readable date adds `recent_messages` with an inclusive ISO 8601
+  `cutoff`. When multiple parents expose the same collection, the application
+  wins for `recent_*`, followed by the first eligible parent in dictionary order.
+- Commands suggest workflows such as `send_email` and `move_message`. Review
+  inferred targets, especially for commands with generic object specifiers.
+
+Each entry in `proposed_operations` records the original `source_operations`.
+Property and class names retain their dictionary spelling. The `curation`
+object is an include list for the proposed names, with reasons for included
+and excluded operations. Curation filters an adapter's existing operations.
+Implement the proposed composites and aliases before applying that list.
+The designer leaves discovery and generated templates unchanged.
+
 ### Import or measure a saved catalog
 
 Run `npm run import-catalog -- --config server.json --catalog tools.json --out capture`
