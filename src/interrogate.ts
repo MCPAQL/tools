@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { readFile } from "node:fs/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -14,8 +14,12 @@ import type {
   InterrogationConfig,
   NormalizedOperation,
 } from "./types.js";
+import { resolveParamSchema, type InputSchema } from "./input-schema.js";
 import { annotationConflicts, classifyFromEffects, moreSevere, readEffectFlags } from "./effects-classification.js";
-import { deepRedact, redactStdioTransport, normalizeSnakeCase, parseJsonText, resolveHeaderEnv, withTimeout, writeJsonFile } from "./shared.js";
+import {
+  deepRedact, normalizeSnakeCase, parseJsonText, redactStdioTransport, redactUrlUserinfo,
+  resolveHeaderEnv, withTimeout, writeJsonFile,
+} from "./shared.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -23,32 +27,44 @@ export interface RawTool {
   name: string;
   description?: string;
   annotations?: Record<string, unknown>;
-  inputSchema?: {
-    type?: string;
-    properties?: Record<string, Record<string, unknown>>;
-    required?: string[];
-    $defs?: Record<string, Record<string, unknown>>;
-    definitions?: Record<string, Record<string, unknown>>;
-  };
+  inputSchema?: InputSchema;
+}
+
+function serverUrl(config: InterrogationConfig): string {
+  if (config.server_url === undefined && config.transport.type === "stdio") {
+    return `stdio://${encodeURIComponent(config.name)}`;
+  }
+  if (typeof config.server_url !== "string" || !config.server_url.trim()) {
+    throw new Error("Interrogation config requires a non-empty 'server_url'.");
+  }
+  return config.server_url;
 }
 
 function validateConfig(config: InterrogationConfig): void {
-  if (!config.name.trim()) {
+  if (typeof config?.name !== "string" || !config.name.trim()) {
     throw new Error("Interrogation config requires a non-empty 'name'.");
   }
 
-  if (!config.server_url.trim()) {
-    throw new Error("Interrogation config requires a non-empty 'server_url'.");
-  }
-
-  const transport = config.transport as { type?: unknown; command?: unknown };
-  if (transport.type === "stdio") {
+  const { transport } = config;
+  if (transport?.type === "stdio") {
     if (typeof transport.command !== "string" || !transport.command.trim()) {
       throw new Error("stdio transport requires a non-empty 'command'.");
     }
-  } else if (transport.type !== "streamable_http") {
-    throw new Error(`Unsupported transport type '${String(transport.type)}'.`);
+    const { args, env, cwd } = transport;
+    if (args !== undefined && (!Array.isArray(args) || !args.every((arg) => typeof arg === "string"))) {
+      throw new Error("stdio transport 'args' must be an array of strings.");
+    }
+    if (env !== undefined && (!env || typeof env !== "object" || Object.getPrototypeOf(env) !== Object.prototype
+      || !Object.values(env).every((value) => typeof value === "string"))) {
+      throw new Error("stdio transport 'env' must be a plain object of strings.");
+    }
+    if (cwd !== undefined && typeof cwd !== "string") {
+      throw new Error("stdio transport 'cwd' must be a string.");
+    }
+  } else if (transport?.type !== "streamable_http") {
+    throw new Error(`Unsupported transport type '${String((transport as { type?: unknown })?.type)}'.`);
   }
+  serverUrl(config);
 
   if (config.auth?.type === "bearer" && !config.auth.token_env && !config.auth.token_command) {
     throw new Error("Bearer auth requires either 'token_env' or 'token_command'.");
@@ -129,48 +145,20 @@ function classifyDanger(endpoint: EndpointCategory): DangerLevel {
   }
 }
 
-const LOCAL_REF = /^#\/(\$defs|definitions)\/([^/]+)$/;
-
-// Schema generators (zod, pydantic) often emit properties as local $refs into $defs.
-// Resolve those so a property's type, description and constraints are not lost.
-function resolveLocalRef(entry: Record<string, unknown>, inputSchema: RawTool["inputSchema"]): Record<string, unknown> {
-  let current = entry;
-  for (let depth = 0; depth < 16 && typeof current.$ref === "string"; depth += 1) {
-    const match = LOCAL_REF.exec(current.$ref);
-    const definitions = match ? (match[1] === "$defs" ? inputSchema?.$defs : inputSchema?.definitions) : undefined;
-    const target = definitions && Object.hasOwn(definitions, match![2]) ? definitions[match![2]] : undefined;
-    if (!target || typeof target !== "object") break;
-    const { $ref: _ref, ...siblings } = current;
-    current = { ...target, ...siblings };
-  }
-  return current;
-}
-
 function normalizeParams(tool: RawTool): DiscoveryParam[] {
-  const properties = tool.inputSchema?.properties ?? {};
-  const required = new Set(tool.inputSchema?.required ?? []);
+  const root = tool.inputSchema ?? {};
+  const properties = root.properties ?? {};
+  const required = new Set(root.required ?? []);
 
   return Object.entries(properties).map(([name, schema]) => {
-    if (!schema || typeof schema !== "object") {
+    if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
       throw new Error(`Tool '${tool.name}' has a non-object schema for input property '${name}'.`);
     }
-    const entry = resolveLocalRef(schema as Record<string, unknown>, tool.inputSchema);
-    const enumValues = Array.isArray(entry.enum)
-      ? entry.enum.filter((value): value is string => typeof value === "string")
-      : undefined;
-
     return {
       name: normalizeSnakeCase(name),
       original_name: name,
-      type: typeof entry.type === "string" ? entry.type : "object",
       required: required.has(name),
-      description: typeof entry.description === "string" ? entry.description : undefined,
-      default: entry.default,
-      enum: enumValues,
-      minimum: typeof entry.minimum === "number" ? entry.minimum : undefined,
-      maximum: typeof entry.maximum === "number" ? entry.maximum : undefined,
-      pattern: typeof entry.pattern === "string" ? entry.pattern : undefined,
-      format: typeof entry.format === "string" ? entry.format : undefined,
+      ...resolveParamSchema(schema, root),
       source_path: `inputSchema.properties.${name}`,
     };
   });
@@ -180,6 +168,9 @@ export interface NormalizeOptions {
   /** Field holding per-tool effect flags. Defaults to "effects". */
   effectsField?: string;
 }
+
+const effectNote = (message: string) => ({ message, heuristic: "effect_classification" });
+const endpointNote = (message: string) => ({ message, heuristic: "endpoint_classification" });
 
 // Effect flags, when the upstream publishes them, decide the endpoint and danger level.
 // Otherwise the name and description heuristic applies. Either way, MCP annotations
@@ -192,16 +183,17 @@ function classifyTool(tool: RawTool, options: NormalizeOptions) {
       endpoint,
       danger,
       confidence: "high" as const,
-      reviewReasons,
+      reviewReasons: reviewReasons.map(effectNote),
       conflicts: annotationConflicts(tool.annotations, endpoint, danger),
       source: "direct_source_metadata" as InferenceSource,
     };
   }
   const heuristic = classifyEndpoint(tool);
-  const fromName = { endpoint: heuristic.endpoint, danger: classifyDanger(heuristic.endpoint), reviewReasons: heuristic.reviewReasons };
+  const fromName = { endpoint: heuristic.endpoint, danger: classifyDanger(heuristic.endpoint) };
   if (!effects) {
     return {
       ...fromName,
+      reviewReasons: heuristic.reviewReasons.map(endpointNote),
       confidence: heuristic.confidence,
       conflicts: annotationConflicts(tool.annotations, fromName.endpoint, fromName.danger),
       source: "heuristic_classification" as InferenceSource,
@@ -209,24 +201,26 @@ function classifyTool(tool: RawTool, options: NormalizeOptions) {
   }
   // Incomplete effects never lower a classification: flags the upstream did publish still
   // count, so take the more severe of the name heuristic and the published flags.
-  const chosen = moreSevere(fromName, classifyFromEffects(effects.flags));
+  const published = classifyFromEffects(effects.flags);
+  const chosen = moreSevere(fromName, published);
   return {
     endpoint: chosen.endpoint,
     danger: chosen.danger,
     confidence: "low" as const,
     reviewReasons: [
-      `Effect flags are incomplete (unknown: ${effects.unknown.join(", ")}); classified as the more severe of the name heuristic and the published flags.`,
-      ...chosen.reviewReasons,
+      effectNote(`Effect flags are incomplete (unknown: ${effects.unknown.join(", ")}). The more severe classification applies.`),
+      ...heuristic.reviewReasons.map(endpointNote),
+      ...published.reviewReasons.map(effectNote),
     ],
     conflicts: annotationConflicts(tool.annotations, chosen.endpoint, chosen.danger),
-    source: "heuristic_classification" as InferenceSource,
+    source: (chosen === published ? "direct_source_metadata" : "heuristic_classification") as InferenceSource,
   };
 }
 
 function normalizeTool(tool: RawTool, warnings: DiscoveryWarning[], options: NormalizeOptions = {}): NormalizedOperation {
   const classification = classifyTool(tool, options);
   const { endpoint, confidence } = classification;
-  const reviewReasons = [...classification.reviewReasons, ...classification.conflicts];
+  const reviewReasons = [...classification.reviewReasons.map((reason) => reason.message), ...classification.conflicts];
   const params = normalizeParams(tool);
   const normalizedOperationName = normalizeSnakeCase(tool.name);
   const operationNameSource: InferenceSource =
@@ -250,9 +244,8 @@ function normalizeTool(tool: RawTool, warnings: DiscoveryWarning[], options: Nor
         || (classification.source === "direct_source_metadata" && (classification.danger === "destructive" || classification.danger === "dangerous"))
         ? "warning"
         : "info",
-      message: reason,
+      ...reason,
       tool: tool.name,
-      heuristic: classification.source === "direct_source_metadata" ? "effect_classification" : "endpoint_classification",
     });
   }
 
@@ -330,13 +323,19 @@ export function normalizeTools(
   return { operations, warnings };
 }
 
-function redactCaptureConfig(config: InterrogationConfig): Record<string, unknown> {
-  const redacted = deepRedact(config) as unknown as Record<string, unknown>;
-  if (config.transport.type === "stdio") {
-    // Redact from the original so env values are judged before key-name redaction rewrites them.
-    redacted.transport = redactStdioTransport(config.transport as unknown as Record<string, unknown>);
+function redactCaptureConfig(config: InterrogationConfig, warnings: DiscoveryWarning[]) {
+  const { transport, ...rest } = config;
+  // Omit credentials entirely here so the source URL remains a valid URI.
+  const server_url = redactUrlUserinfo(serverUrl(config), "");
+  const launch = transport.type === "stdio" ? redactStdioTransport({ ...transport }) : deepRedact(transport);
+  if (transport.type === "stdio" && !isDeepStrictEqual(launch, transport)) {
+    warnings.push({
+      code: "LAUNCH_CONFIG_REDACTED",
+      severity: "warning",
+      message: "Stdio launch settings were redacted. Use environment references for secrets and a relative cwd before generating the adapter.",
+    });
   }
-  return redacted;
+  return { ...deepRedact(rest), server_url, transport: launch };
 }
 
 /** Shared by live interrogation and offline catalog import, so both produce the same bundle for the same tools. */
@@ -348,11 +347,13 @@ export function assembleBundle(options: {
   rawCaptureExtras?: Record<string, unknown>;
 }): DiscoveryBundle {
   const { config, tools } = options;
+  const normalized = normalizeTools(tools, { effectsField: config.classification?.effects_field });
+  const capture = redactCaptureConfig(config, normalized.warnings);
   return {
     schema_version: "1.0.0-draft",
     source: {
       name: config.name,
-      server_url: config.server_url,
+      server_url: capture.server_url,
       transport: config.transport.type,
       captured_at: options.capturedAt ?? new Date().toISOString(),
       server: options.server ?? {},
@@ -364,13 +365,13 @@ export function assembleBundle(options: {
         // Preserve the operator-provided command here for reproducibility; capture_config_redacted is the secrecy boundary.
         token_command: config.auth?.token_command,
       },
-      capture_config_redacted: redactCaptureConfig(config),
+      capture_config_redacted: capture,
     },
     raw_capture: {
       tools,
       ...options.rawCaptureExtras,
     },
-    normalized_bundle: normalizeTools(tools, { effectsField: config.classification?.effects_field }),
+    normalized_bundle: normalized,
   };
 }
 
@@ -458,7 +459,7 @@ export async function interrogateServer(config: InterrogationConfig): Promise<Di
   }
   const requestHeaders = await resolveAuthHeaders(config);
   const client = new Client({ name: "mcpaql-interrogate", version: "0.1.0" });
-  const transport = new StreamableHTTPClientTransport(new URL(config.server_url), {
+  const transport = new StreamableHTTPClientTransport(new URL(serverUrl(config)), {
     requestInit: {
       headers: requestHeaders,
     },

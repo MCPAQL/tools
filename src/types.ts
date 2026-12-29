@@ -24,10 +24,8 @@ export interface StdioTransportConfig {
   env?: Record<string, string>;
 }
 
-export interface InterrogationConfig {
+export type InterrogationConfig = {
   name: string;
-  server_url: string;
-  transport: StreamableHttpTransportConfig | StdioTransportConfig;
   auth?: {
     type: "bearer";
     token_env?: string;
@@ -50,7 +48,10 @@ export interface InterrogationConfig {
     tool: string;
     arguments?: Record<string, unknown>;
   }>;
-}
+} & (
+  | { transport: StreamableHttpTransportConfig; server_url: string }
+  | { transport: StdioTransportConfig; server_url?: string }
+);
 
 export interface DiscoveryWarning {
   code: string;
