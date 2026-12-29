@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { runGitHubLlmBenchmark } from "../src/github-llm-benchmark.js";
 import { buildLlmMetricsReport, loadLlmMetricsInput } from "../src/parity/llm-metrics.js";
 
@@ -245,15 +246,15 @@ test("GitHub LLM benchmark rejects wildcard fixture allocations for mutable task
   );
 });
 
-test("GitHub LLM benchmark closes connected live clients when later setup fails", async () => {
+test("GitHub LLM benchmark closes connected live clients when later setup fails", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "github-llm-benchmark-live-cleanup-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const manifestPath = path.join(root, "manifest.json");
   const artifactRoot = path.join(root, "artifacts", "github-llm-benchmark");
   const outputPath = path.join(artifactRoot, "metrics-input.json");
-  const rawServerPath = path.join(root, "raw-server.cjs");
+  const rawServerPath = fileURLToPath(new URL("./fixtures/discovery-stdio.mjs", import.meta.url));
+  const rawLogPath = path.join(root, "raw-events.jsonl");
   const adaptedServerPath = path.join(root, "adapted-server.cjs");
-  const rawClosedPath = path.join(root, "raw-closed.txt");
-  const rawPidPath = path.join(root, "raw-pid.txt");
 
   await writeFile(manifestPath, JSON.stringify({
     suite: "github-mcp",
@@ -275,48 +276,8 @@ test("GitHub LLM benchmark closes connected live clients when later setup fails"
       },
     ],
   }, null, 2), "utf8");
-  await writeFile(rawServerPath, `
-const fs = require("node:fs");
-const closedPath = process.argv[2];
-const pidPath = process.argv[3];
-fs.writeFileSync(pidPath, String(process.pid));
-let buffer = "";
-let closed = false;
-function markClosed() {
-  if (closed) return;
-  closed = true;
-  fs.writeFileSync(closedPath, "closed");
-  process.exit(0);
-}
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  buffer += chunk;
-  for (;;) {
-    const index = buffer.indexOf("\\n");
-    if (index === -1) break;
-    const line = buffer.slice(0, index);
-    buffer = buffer.slice(index + 1);
-    if (!line.trim()) continue;
-    const message = JSON.parse(line);
-    if (message.method === "initialize") {
-      const requestedProtocolVersion = message.params && message.params.protocolVersion;
-      process.stdout.write(JSON.stringify({
-        jsonrpc: "2.0",
-        id: message.id,
-        result: {
-          protocolVersion: requestedProtocolVersion,
-          capabilities: { tools: {} },
-          serverInfo: { name: "fake-github-mcp", version: "0.1.0" }
-        }
-      }) + "\\n");
-    }
-  }
-});
-process.stdin.on("end", markClosed);
-process.stdin.on("close", markClosed);
-setInterval(() => {}, 1000);
-`, "utf8");
-  await writeFile(adaptedServerPath, "process.exit(1);\n", "utf8");
+  // Disconnect with initialize in flight so the SDK must clear its request timer.
+  await writeFile(adaptedServerPath, 'process.stdin.once("data", () => process.exit(1));\n', "utf8");
 
   await withEnv({
     ANTHROPIC_API_KEY: "test-anthropic-key",
@@ -326,12 +287,11 @@ setInterval(() => {}, 1000);
     GITHUB_BENCHMARK_REVIEWER: "benchmark-reviewer",
     GITHUB_PERSONAL_ACCESS_TOKEN: "test-github-token",
     GITHUB_TOOLSETS: "default,actions,labels,git",
-    RAW_GITHUB_MCP_COMMAND: `${JSON.stringify(process.execPath)} ${JSON.stringify(rawServerPath)} ${JSON.stringify(rawClosedPath)} ${JSON.stringify(rawPidPath)}`,
+    RAW_GITHUB_MCP_COMMAND: `${JSON.stringify(process.execPath)} ${JSON.stringify(rawServerPath)} normal ${JSON.stringify(rawLogPath)}`,
     MCPAQL_GITHUB_ADAPTER_SERVER: adaptedServerPath,
     MCPAQL_GITHUB_ADAPTER_SCHEMA: path.join(root, "adapter.schema.json"),
     MCPAQL_GITHUB_ADAPTER_PROVENANCE: path.join(root, "adapter.provenance.json"),
   }, async () => {
-    let rawClosed = false;
     try {
       await assert.rejects(
         runGitHubLlmBenchmark({
@@ -342,11 +302,14 @@ setInterval(() => {}, 1000);
           runsPerConfiguration: 1,
           model: "claude-test",
         }),
+        { code: ErrorCode.ConnectionClosed },
       );
-      await waitForFile(rawClosedPath);
-      rawClosed = true;
-    } finally {
-      if (!rawClosed) await killProcessIfAlive(rawPidPath);
+      const [start, ...events] = (await readFile(rawLogPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+      assert.deepEqual(events, ["initialize", "notifications/initialized", "EOF"]);
+      assert.throws(() => process.kill(start.pid, 0), { code: "ESRCH" }, "raw server must be gone when setup rejects");
+    } catch (error) {
+      await killProcessIfAlive(rawLogPath);
+      throw error;
     }
   });
 });
@@ -370,24 +333,10 @@ async function withEnv(vars: Record<string, string>, fn: () => Promise<void>): P
   }
 }
 
-async function waitForFile(filePath: string, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      await stat(filePath);
-      return;
-    } catch (error) {
-      if (!isNodeError(error) || error.code !== "ENOENT") throw error;
-      await sleep(50);
-    }
-  }
-  await stat(filePath);
-}
-
-async function killProcessIfAlive(pidPath: string): Promise<void> {
+async function killProcessIfAlive(logPath: string): Promise<void> {
   try {
-    const pid = Number.parseInt(await readFile(pidPath, "utf8"), 10);
-    if (Number.isInteger(pid)) process.kill(pid, "SIGTERM");
+    const { pid } = JSON.parse((await readFile(logPath, "utf8")).split("\n")[0]);
+    if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGTERM");
   } catch (error) {
     if (!isNodeError(error) || (error.code !== "ENOENT" && error.code !== "ESRCH")) throw error;
   }

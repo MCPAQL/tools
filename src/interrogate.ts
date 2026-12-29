@@ -503,8 +503,7 @@ export async function interrogateServer(config: InterrogationConfig, signal?: Ab
   } finally {
     if (cancel) signal?.removeEventListener("abort", cancel);
     await transport.close();
-    // Closing a transport rejects outstanding RPCs but does not clear the
-    // SDK request timer. Abort after close to avoid sending another message.
+    // Abort only after close so the SDK cannot send a cancellation for initialize.
     active.abort();
   }
 }
