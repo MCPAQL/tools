@@ -77,6 +77,27 @@ Discovery ignores blank or unresolved targets. When a suite imports the system
 and `window` in that suite unless the dictionary defines the class itself. It
 doesn't load external XML or add members from the imported file.
 
+Add `--generate-templates` to write `templates.json` beside `discovery-bundle.json`.
+Pass that file to the adapter generator with `--templates capture/templates.json`.
+Generation reads the dictionary without launching the application.
+
+```sh
+npm run sdef-interrogate -- --app Mail --out capture --generate-templates
+```
+
+The overrides cover readable and writable properties and readable element lists,
+including merged extensions. Commands keep their existing behavior. Each list
+accepts an integer `limit` (default 50) and returns zero-based indices with
+available summary fields such as `name`, `id` or `subject`. For example, use the
+indices from `list_application_accounts` and `list_account_mailboxes` as
+`account_index` and `mailbox_index` in `list_mailbox_messages`. When a class has
+multiple parents, the generator follows the first path in dictionary order
+from `application`. Review inferred paths for classes with no declared parent.
+
+The adapter replaces the discovery parameters with the template's parameters.
+For updates, supply `value` as text, an integer, a boolean or a real number.
+Send dates as ISO 8601 strings and lists or records as JSON-encoded text.
+
 ### Import or measure a saved catalog
 
 Run `npm run import-catalog -- --config server.json --catalog tools.json --out capture`

@@ -20,7 +20,7 @@
     "interrogate": "node --import tsx src/cli.ts",
     "diff": "tsx src/diff-cli.ts",
     "conformance": "tsx src/conformance-cli.ts",
-    "sdef-interrogate": "tsx src/sdef-cli.ts",
+    "sdef-interrogate": "node --import tsx src/sdef-cli.ts",
     "parity": "tsx src/parity-cli.ts",
     "github-llm-benchmark": "node --import tsx src/github-llm-benchmark-cli.ts",
     "import-catalog": "node --import tsx src/catalog-cli.ts",

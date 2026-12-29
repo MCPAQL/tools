@@ -11,6 +11,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 import type { SdefParseResult } from "../src/sdef-parser.js";
+import type { TemplateOverridesDocument } from "../src/template-generator.js";
 import type { DiscoveryBundle } from "../src/types.js";
 
 const runCli = (...args: string[]) =>
@@ -88,6 +89,26 @@ test("sdef CLI: cross-suite extensions appear once in the parsed file and discov
     "native-applescript:list_elements:account.mailbox",
     "native-applescript:list_elements:account.rule",
   ]);
+  await assert.rejects(readFile(path.join(dir, "templates.json")), { code: "ENOENT" });
+});
+
+test("sdef CLI: --generate-templates writes matching overrides alongside discovery", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mcpaql-sdef-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sdefPath = path.join(dir, "Terms.sdef");
+  await writeFile(sdefPath, `<dictionary><suite>
+    <class name="application"/>
+    <class-extension extends="application"><element type="mailbox"/></class-extension>
+    <class name="mailbox"><property name="unread count" type="integer" access="r"/></class>
+  </suite></dictionary>`);
+
+  await runCli("--sdef", sdefPath, "--app", "My Mail", "--out", dir, "--generate-templates");
+  const bundle: DiscoveryBundle = JSON.parse(await readFile(path.join(dir, "discovery-bundle.json"), "utf8"));
+  const doc: TemplateOverridesDocument = JSON.parse(await readFile(path.join(dir, "templates.json"), "utf8"));
+  assert.equal(doc.schema_version, "1.0.0-draft");
+  assert.deepEqual(Object.keys(doc.templates), bundle.normalized_bundle.operations.map((op) => op.operation_name));
+  assert.ok(doc.templates.list_application_mailboxes.script.includes('Application("My Mail")'));
+  assert.ok(doc.templates.get_mailbox_unread_count.script.includes(".unreadCount()"));
 });
 
 test("sdef CLI: reject a missing --app value or a blank name without --sdef", async () => {

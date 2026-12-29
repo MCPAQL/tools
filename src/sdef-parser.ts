@@ -243,11 +243,14 @@ function attr(node: XmlNode, name: string, defaultValue = ""): string {
 function parseProperty(node: XmlNode): SdefProperty {
   const accessStr = attr(node, "access", "rw");
   const access = accessStr === "r" ? "r" : accessStr === "w" ? "w" : "rw";
+  // Cocoa dictionaries commonly declare list properties with a nested <type>.
+  const typeNode = findChild(node, "type") ?? node;
+  const type = attr(typeNode, "type", "text").trim();
 
   return {
     name: attr(node, "name").trim(),
     code: attr(node, "code"),
-    type: attr(node, "type", "text"),
+    type: attr(typeNode, "list") === "yes" ? `list of ${type}` : type,
     description: attr(node, "description"),
     access,
   };
@@ -291,7 +294,7 @@ function parseClass(node: XmlNode, pending: Map<string, XmlNode[]>): SdefClass {
     name,
     code: attr(node, "code"),
     description: attr(node, "description"),
-    plural: attr(node, "plural") || simplePlural(name),
+    plural: attr(node, "plural").trim() || simplePlural(name),
     ...parseClassMembers(parts),
   };
 }
@@ -506,7 +509,7 @@ export function classifySdefCommand(command: SdefCommand): {
 /**
  * Classify a class property access as a CRUD operation.
  */
-function classifyPropertyAccess(
+export function classifyPropertyAccess(
   className: string,
   property: SdefProperty,
 ): { readOp: NormalizedOperation | null; writeOp: NormalizedOperation | null } {
@@ -608,37 +611,65 @@ function classifyPropertyAccess(
   return { readOp, writeOp };
 }
 
-/**
- * Naive English pluralization covering common suffixes.
- */
+const IRREGULAR_PLURALS = new Map([
+  ["person", "people"],
+  ["child", "children"],
+  ["mouse", "mice"],
+  ["quiz", "quizzes"],
+  ["series", "series"],
+  ["species", "species"],
+  ["fish", "fish"],
+  ["sheep", "sheep"],
+]);
+
+// Inflect the last word only when the dictionary does not specify a plural.
 function simplePlural(word: string): string {
-  if (word.endsWith("s") || word.endsWith("x") || word.endsWith("ch") || word.endsWith("sh")) {
-    return word + "es";
-  }
-  if (word.endsWith("y") && !/[aeiou]y$/.test(word)) {
-    return word.slice(0, -1) + "ies";
-  }
+  const last = word.match(/[a-z]+$/i)?.[0] ?? "";
+  const irregular = IRREGULAR_PLURALS.get(last.toLowerCase());
+  if (irregular) return word.slice(0, -last.length) + irregular;
+  if (/(?:s|x|z|ch|sh)$/i.test(word)) return word + "es";
+  if (/[^aeiou]y$/i.test(word)) return word.slice(0, -1) + "ies";
   return word + "s";
 }
 
-function mapSdefTypeToJsonType(sdefType: string): string {
-  const typeMap: Record<string, string> = {
-    text: "string",
-    "Unicode text": "string",
-    integer: "integer",
-    real: "number",
-    boolean: "boolean",
-    date: "string",
-    list: "array",
-    record: "object",
-    specifier: "string",
-    any: "string",
-    file: "string",
-    alias: "string",
-    number: "number",
-  };
+export function mapSdefTypeToJsonType(sdefType: string) {
+  const type = sdefType.trim().toLowerCase();
+  if (type === "list" || type.startsWith("list of ")) return "array";
+  switch (type) {
+    case "integer":
+    case "boolean":
+      return type;
+    case "real":
+    case "number":
+      return "number";
+    case "record":
+      return "object";
+    default:
+      return "string";
+  }
+}
 
-  return typeMap[sdefType] ?? "string";
+export function indexSdefClasses(sdef: SdefParseResult): Map<string, SdefClass> {
+  const classes = new Map<string, SdefClass>();
+  for (const suite of sdef.suites) {
+    for (const cls of suite.classes) {
+      const key = cls.name.toLowerCase();
+      if (!classes.has(key)) {
+        classes.set(key, cls.plural ? cls : { ...cls, plural: simplePlural(cls.name) });
+      }
+    }
+  }
+  return classes;
+}
+
+export function describeElement(classes: Map<string, SdefClass>, parent: SdefClass, element: SdefElement) {
+  const child = classes.get(element.type.toLowerCase());
+  const plural = child?.plural || simplePlural(element.type);
+  return {
+    child,
+    plural,
+    operationName: `list_${normalizeSnakeCase(parent.name)}_${normalizeSnakeCase(plural)}`,
+  };
 }
 
 function classifyDanger(endpoint: EndpointCategory): DangerLevel {
@@ -770,6 +801,7 @@ export function sdefToOperations(
   const includeProperties = options?.includeProperties ?? true;
   const includeElements = options?.includeElements ?? true;
   const suiteFilter = options?.suiteFilter ? new Set(options.suiteFilter) : null;
+  const classes = indexSdefClasses(sdef);
 
   const operations: NormalizedOperation[] = [];
   const warnings: DiscoveryWarning[] = [];
@@ -796,12 +828,13 @@ export function sdefToOperations(
 
       if (includeElements) {
         for (const element of cls.elements) {
+          if (element.access === "w") continue;
           const classSnake = normalizeSnakeCase(cls.name);
-          const elementSnake = normalizeSnakeCase(element.type);
+          const { operationName } = describeElement(classes, cls, element);
 
           operations.push({
             source_tool_name: `${cls.name}.${element.type}`,
-            operation_name: `list_${classSnake}_${simplePlural(elementSnake)}`,
+            operation_name: operationName,
             description: `List ${element.type} elements of ${cls.name}.`,
             endpoint: "READ",
             endpoint_confidence: "high",
