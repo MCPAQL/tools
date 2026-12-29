@@ -5,7 +5,7 @@
  */
 
 import assert from "node:assert/strict";
-import { access } from "node:fs/promises";
+import { access, constants } from "node:fs/promises";
 import test from "node:test";
 
 import {
@@ -97,6 +97,127 @@ test("parseSdefXml: parses classes with properties and elements", () => {
   assert.equal(cls.properties[1].access, "rw");
   assert.equal(cls.elements.length, 1);
   assert.equal(cls.elements[0].type, "mailbox");
+});
+
+test("parseSdefXml: a same-suite extension adds members without replacing class metadata", () => {
+  const { suites } = parseSdefXml(`<dictionary>
+    <suite name="Mail">
+      <class name="mailbox" code="mbxp" description="A mailbox" plural="mailboxes">
+        <property name="name" code="pnam" access="r"/>
+        <element type="message" access="r"/>
+      </class>
+      <class-extension extends="mailbox" description="Extra fields">
+        <property name="unread count" code="urct" type="integer" description="Unread messages" access="r"/>
+        <element type="mailbox"/>
+      </class-extension>
+    </suite>
+  </dictionary>`);
+
+  assert.deepEqual(suites[0].classes, [{
+    name: "mailbox",
+    code: "mbxp",
+    description: "A mailbox",
+    plural: "mailboxes",
+    properties: [
+      { name: "name", code: "pnam", type: "text", description: "", access: "r" },
+      { name: "unread count", code: "urct", type: "integer", description: "Unread messages", access: "r" },
+    ],
+    elements: [{ type: "message", access: "r" }, { type: "mailbox", access: "rw" }],
+  }]);
+});
+
+test("parseSdefXml: cross-suite members belong to the parent suite regardless of suite order", () => {
+  const base = `<suite name="Base"><class name=" Account "/></suite>`;
+  const extra = `<suite name="Extra">
+    <class-extension extends="  ACCOUNT  ">
+      <property name="enabled" type="boolean" access="r"/>
+      <element type="mailbox" access="r"/>
+    </class-extension>
+  </suite>`;
+
+  for (const xml of [base + extra, extra + base]) {
+    const result = parseSdefXml(`<dictionary>${xml}</dictionary>`);
+    const [account] = result.suites.find((s) => s.name === "Base")!.classes;
+    assert.equal(account.name, "Account");
+    assert.deepEqual(account.properties.map((p) => p.name), ["enabled"]);
+    assert.deepEqual(account.elements, [{ type: "mailbox", access: "r" }]);
+    assert.deepEqual(result.suites.find((s) => s.name === "Extra")!.classes, []);
+    const { operations } = sdefToOperations(result, { suiteFilter: ["Base"] });
+    assert.deepEqual(operations.map((op) => op.operation_name), ["get_account_enabled", "list_account_mailboxes"]);
+  }
+});
+
+test("parseSdefXml: parent members win, then the first extension in document order", () => {
+  const result = parseSdefXml(`<dictionary>
+    <suite name="Mail">
+      <class-extension extends="account">
+        <property name="enabled" type="boolean" access="r"/>
+        <property name=" NAME " access="rw"/>
+        <element type="rule" access="r"/>
+        <element type="mailbox" access="rw"/>
+      </class-extension>
+      <class name="account">
+        <property name="name" code="pnam" access="r"/>
+        <element type="mailbox" access="r"/>
+      </class>
+      <class-extension extends="account">
+        <property name="enabled" access="rw"/>
+        <property name="port" type="integer"/>
+        <property name="port" type="integer"/>
+        <element type=" Rule "/>
+        <element type="message"/>
+        <element type="message"/>
+      </class-extension>
+    </suite>
+  </dictionary>`);
+
+  const [account] = result.suites[0].classes;
+  assert.deepEqual(account.properties.map((p) => p.name), ["name", "enabled", "port"]);
+  assert.equal(account.properties[0].code, "pnam");
+  assert.equal(account.properties[1].type, "boolean");
+  assert.deepEqual(account.elements, [
+    { type: "mailbox", access: "r" },
+    { type: "rule", access: "r" },
+    { type: "message", access: "rw" },
+  ]);
+  assert.deepEqual(sdefToOperations(result).operations.map((op) => op.operation_name), [
+    "get_account_name", "get_account_enabled", "get_account_port", "set_account_port",
+    "list_account_mailboxes", "list_account_rules", "list_account_messages",
+  ]);
+});
+
+test("parseSdefXml: orphan, missing and blank extension targets add no classes or operations", () => {
+  const result = parseSdefXml(`<dictionary>
+    <suite name="Mail">
+      <class name="account"/>
+      <class-extension extends="nonexistent"><property name="lost"/></class-extension>
+      <class-extension name="account"><element type="message"/></class-extension>
+      <class-extension extends=""><property name="empty"/></class-extension>
+      <class-extension extends="   "><element type="mailbox"/></class-extension>
+    </suite>
+  </dictionary>`);
+
+  assert.deepEqual(result.suites[0].classes.map((cls) => cls.name), ["account"]);
+  assert.deepEqual(sdefToOperations(result).operations, []);
+});
+
+test("parseSdefXml: CocoaStandard imports supply missing parents but never shadow explicit classes", () => {
+  const { suites } = parseSdefXml(`<dictionary xmlns:xi="http://www.w3.org/2001/XInclude">
+    <suite name="Standard Suite">
+      <xi:include href="file://localhost/System/Library/ScriptingDefinitions/CocoaStandard.sdef"/>
+    </suite>
+    <suite name="Mail">
+      <class-extension extends="application"><element type="account"/></class-extension>
+      <class-extension extends="window"><property name="visible"/></class-extension>
+      <class-extension extends="nonexistent"><property name="lost"/></class-extension>
+      <class name="window" code="mywn"/>
+    </suite>
+  </dictionary>`);
+
+  assert.deepEqual(suites[0].classes.map((cls) => cls.name), ["application"]);
+  assert.deepEqual(suites[0].classes[0].elements, [{ type: "account", access: "rw" }]);
+  assert.deepEqual(suites[1].classes.map((cls) => cls.code), ["mywn"]);
+  assert.equal(suites[1].classes[0].properties[0].name, "visible");
 });
 
 test("parseSdefXml: parses enumerations", () => {
@@ -357,9 +478,9 @@ test("sdefToOperations: can exclude properties and elements", () => {
 
 test("parseSdefFile: parses real Mail.sdef", async (t) => {
   try {
-    await access(MAIL_SDEF_PATH);
+    await access(MAIL_SDEF_PATH, constants.R_OK);
   } catch {
-    t.skip("Mail.sdef not found - skipping integration test.");
+    t.skip("Mail.sdef is not readable - skipping integration test.");
     return;
   }
 
@@ -372,8 +493,18 @@ test("parseSdefFile: parses real Mail.sdef", async (t) => {
   assert.ok(suiteNames.some((n) => n.includes("Mail") || n.includes("Standard")),
     `Expected a Mail or Standard suite, got: ${suiteNames.join(", ")}`);
 
+  const classes = sdef.suites.flatMap((suite) => suite.classes);
+  const account = classes.find((cls) => cls.name === "account");
+  const application = classes.find((cls) => cls.name === "application");
+  assert.ok(account?.properties.some((p) => p.name === "email addresses"));
+  assert.ok(application?.properties.some((p) => p.name === "inbox" && p.access === "r"));
+  assert.ok(application?.elements.some((e) => e.type === "account"));
+
   const { operations, warnings } = sdefToOperations(sdef);
   assert.ok(operations.length > 0, "Expected at least one operation from Mail.sdef");
+  for (const name of ["get_account_email_addresses", "get_application_inbox", "list_application_accounts"]) {
+    assert.equal(operations.filter((op) => op.operation_name === name).length, 1, name);
+  }
 
   // Should have some READ operations (property access, 'get' command)
   const readOps = operations.filter((op) => op.endpoint === "READ");

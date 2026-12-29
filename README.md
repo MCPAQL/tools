@@ -67,6 +67,16 @@ sets the application name even when you supply the file. Otherwise, discovery us
 the nearest enclosing `.app` bundle name, then the dictionary title. An untitled
 standalone file uses its filename without the `.sdef` extension.
 
+Discovery merges `<class-extension>` properties and elements into the parent class
+across suites, even when the extension appears first. It matches names and element
+types case-insensitively after trimming whitespace. The parent definition wins
+on duplicates, followed by the first extension to define each member.
+
+Discovery ignores blank or unresolved targets. When a suite imports the system
+`CocoaStandard.sdef`, discovery keeps local extensions to `application`, `document`,
+and `window` in that suite unless the dictionary defines the class itself. It
+doesn't load external XML or add members from the imported file.
+
 ### Import or measure a saved catalog
 
 Run `npm run import-catalog -- --config server.json --catalog tools.json --out capture`

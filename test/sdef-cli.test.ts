@@ -10,6 +10,9 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import type { SdefParseResult } from "../src/sdef-parser.js";
+import type { DiscoveryBundle } from "../src/types.js";
+
 const runCli = (...args: string[]) =>
   promisify(execFile)(process.execPath, ["--import", "tsx", "src/sdef-cli.ts", ...args]);
 
@@ -56,6 +59,36 @@ for (const { scenario, file, app, title, suffix = "", expected } of [
     assert.equal(JSON.parse(stdout).application, expected);
   });
 }
+
+test("sdef CLI: cross-suite extensions appear once in the parsed file and discovery bundle", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mcpaql-sdef-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sdefPath = path.join(dir, "Terms.sdef");
+  await writeFile(sdefPath, `<dictionary>
+    <suite name="Extra">
+      <class-extension extends="account">
+        <property name="enabled" type="boolean"/>
+        <element type="mailbox"/>
+        <element type="rule"/>
+      </class-extension>
+    </suite>
+    <suite name="Base"><class name="account"><element type="mailbox"/></class></suite>
+  </dictionary>`);
+
+  await runCli("--sdef", sdefPath, "--out", dir);
+  const parsed: SdefParseResult = JSON.parse(await readFile(path.join(dir, "sdef-parsed.json"), "utf8"));
+  assert.deepEqual(parsed.suites[0].classes, []);
+  const [account] = parsed.suites[1].classes;
+  assert.deepEqual(account.properties.map((p) => p.name), ["enabled"]);
+  assert.deepEqual(account.elements.map((e) => e.type), ["mailbox", "rule"]);
+  const bundle: DiscoveryBundle = JSON.parse(await readFile(path.join(dir, "discovery-bundle.json"), "utf8"));
+  assert.deepEqual(bundle.normalized_bundle.operations.map((op) => op.maps_to), [
+    "native-applescript:get_property:account.enabled",
+    "native-applescript:set_property:account.enabled",
+    "native-applescript:list_elements:account.mailbox",
+    "native-applescript:list_elements:account.rule",
+  ]);
+});
 
 test("sdef CLI: reject a missing --app value or a blank name without --sdef", async () => {
   await assert.rejects(runCli("--app", "--out", "."), /Missing value for --app/);
