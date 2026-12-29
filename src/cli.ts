@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { parseArgs } from "./shared.js";
 import { interrogateServer, loadConfig, persistBundle } from "./interrogate.js";
 
@@ -11,7 +12,16 @@ async function main(): Promise<void> {
   }
 
   const config = await loadConfig(configPath);
-  const bundle = await interrogateServer(config);
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  if (config.transport.type === "stdio") {
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  }
+  const bundle = await interrogateServer(config, controller.signal).finally(() => {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  });
   await persistBundle(bundle, outDir);
 
   console.log(
@@ -20,6 +30,7 @@ async function main(): Promise<void> {
         out_dir: outDir,
         tool_count: bundle.normalized_bundle.operations.length,
         warning_count: bundle.normalized_bundle.warnings.length,
+        footprint: bundle.raw_capture.footprint,
       },
       null,
       2,

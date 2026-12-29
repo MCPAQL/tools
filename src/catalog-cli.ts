@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { readFile } from "node:fs/promises";
 
 import { importToolCatalog } from "./catalog-import.js";
@@ -21,9 +22,10 @@ async function main(): Promise<void> {
     config,
     catalogText: await readFile(catalogPath),
     catalogPath,
-    server: args["server-name"] || args["server-version"]
-      ? { name: args["server-name"], version: args["server-version"] }
-      : undefined,
+    server: {
+      ...(args["server-name"] && { name: args["server-name"] }),
+      ...(args["server-version"] && { version: args["server-version"] }),
+    },
   });
   await persistBundle(bundle, outDir);
 
