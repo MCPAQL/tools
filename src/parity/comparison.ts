@@ -112,17 +112,20 @@ export function classify(
   officialOk: boolean, mcpaqlOk: boolean,
   officialPayload: unknown, mcpaqlPayload: unknown,
   options: NormalizeOptions = {},
+  callErrors: { official?: string; mcpaql?: string } = {},
 ): { cls: ParityClass; detail?: string } {
   const safe = (x: unknown) => (JSON.stringify(canonicalize(x)) ?? "<undefined>").slice(0, 200);
   if (!officialOk && !mcpaqlOk) {
     const unwrapped = upstreamErrorPayload(mcpaqlPayload);
-    const same = unwrapped !== undefined
+    const same = !callErrors.official && !callErrors.mcpaql && unwrapped !== undefined
       && JSON.stringify(canonicalize(normalize(officialPayload, options))) === JSON.stringify(canonicalize(normalize(unwrapped, options)));
     if (same) return { cls: "SAME_ERROR", detail: safe(officialPayload) };
-    return { cls: "BOTH_ERROR", detail: `official: ${safe(officialPayload)} | mcpaql: ${safe(mcpaqlPayload)}` };
+    const official = callErrors.official ?? `official: ${safe(officialPayload)}`;
+    const mcpaql = callErrors.mcpaql ?? `mcpaql: ${safe(mcpaqlPayload)}`;
+    return { cls: "BOTH_ERROR", detail: `${official} | ${mcpaql}` };
   }
-  if (!officialOk && mcpaqlOk) return { cls: "OFFICIAL_ERROR", detail: safe(officialPayload) };
-  if (officialOk && !mcpaqlOk) return { cls: "MCPAQL_ERROR", detail: safe(mcpaqlPayload) };
+  if (!officialOk && mcpaqlOk) return { cls: "OFFICIAL_ERROR", detail: callErrors.official ?? safe(officialPayload) };
+  if (officialOk && !mcpaqlOk) return { cls: "MCPAQL_ERROR", detail: callErrors.mcpaql ?? safe(mcpaqlPayload) };
   const offRaw = JSON.stringify(canonicalize(officialPayload)) ?? "<undefined>";
   const mcpRaw = JSON.stringify(canonicalize(mcpaqlPayload)) ?? "<undefined>";
   if (offRaw === mcpRaw) return { cls: "IDENTICAL" };

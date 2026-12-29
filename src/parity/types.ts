@@ -107,7 +107,7 @@ export interface Suite<F> {
    * several sessions should record each one on that object as it goes.
    */
   openSessions?(fixtures: F, clients: ParityClients): Promise<F>;
-  /** Optional: close what openSessions opened, before the clients disconnect. */
+  /** Close what openSessions opened. After five seconds the runner proceeds to disconnect both clients. */
   closeSessions?(fixtures: F, clients: ParityClients): Promise<void>;
 }
 
@@ -159,7 +159,8 @@ export interface RunReport {
   label?: string;
   /** The upstream URL, or "stdio:<command>" for a stdio upstream. */
   upstreamUrl: string;
-  upstreamTransport: "http" | "stdio";
+  /** Absent from HTTP reports written before stdio support. */
+  upstreamTransport?: "http" | "stdio";
   totals: Record<string, number>;
   ops: OpResult[];
 }

@@ -7,8 +7,9 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { Client as SdkClient, type Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import Ajv from "ajv";
-import addFormats from "ajv-formats";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { Ajv } from "ajv";
+import formats from "ajv-formats";
 
 import { callMcpaql, callOfficial } from "../src/parity/calls.js";
 import { loadAdapterMetadata } from "../src/parity/metadata.js";
@@ -34,7 +35,7 @@ import {
   writeLlmMetricsMarkdownSummary,
   writeLlmMetricsReport,
   type LlmMetricsReportInput,
-  type Suite,
+  type RunReport,
 } from "../src/parity-runner.js";
 
 const execFile = promisify(execFileCallback);
@@ -140,6 +141,20 @@ test("mergeOfficialExtraHeaders strips Authorization so runtime token wins", (t)
   assert.equal(warnings.some((warning) => warning.includes("ignoring extra header \"authorization\"")), true);
 });
 
+test("runParitySuite distinguishes missing HTTP tokenEnv from an unset variable", async () => {
+  const suite = {
+    name: "http-suite",
+    upstreamUrl: "https://example.test/mcp",
+    operations: [],
+    async setupFixtures() { return {}; },
+    async teardownFixtures() {},
+  };
+  const options = { adapterServerJs: "unused", reportPath: "unused" };
+  await assert.rejects(runParitySuite(suite, options), /tokenEnv is required for HTTP/);
+  const tokenEnv = "PARITY_TEST_UNSET_TOKEN";
+  await assert.rejects(runParitySuite({ ...suite, tokenEnv }, options), /Token env var "PARITY_TEST_UNSET_TOKEN" not set/);
+});
+
 test("runParitySuite tears down fixtures when transport creation fails", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "parity-teardown-"));
   const dist = path.join(root, "dist");
@@ -184,25 +199,24 @@ test("runParitySuite tears down fixtures when transport creation fails", async (
   assert.equal(tornDown, true);
 });
 
-test("writeRunReport creates missing report directories", async (t) => {
-  const root = await mkdtemp(path.join(tmpdir(), "parity-report-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const reportPath = path.join(root, "nested", "reports", "parity-report.json");
-
-  await writeRunReport(reportPath, {
+test("RunReport accepts legacy HTTP reports and new writes include the transport", async (t) => {
+  const legacy: RunReport = {
     suite: "report-suite",
     startedAt: "2026-06-03T00:00:00.000Z",
     finishedAt: "2026-06-03T00:00:01.000Z",
     adapterPath: "/tmp/adapter/dist/server.js",
     upstreamUrl: "https://example.test/mcp",
-    upstreamTransport: "http",
     totals: { TOTAL: 0 },
     ops: [],
-  });
+  };
+  assert.equal(legacy.upstreamTransport, undefined);
+  const root = await mkdtemp(path.join(tmpdir(), "parity-report-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const reportPath = path.join(root, "nested", "reports", "parity-report.json");
+  await writeRunReport(reportPath, { ...legacy, upstreamTransport: "http" });
 
-  const report = JSON.parse(await readFile(reportPath, "utf8")) as { suite: string; totals: Record<string, number> };
-  assert.equal(report.suite, "report-suite");
-  assert.deepEqual(report.totals, { TOTAL: 0 });
+  const report: RunReport = JSON.parse(await readFile(reportPath, "utf8"));
+  assert.deepEqual(report, { ...legacy, upstreamTransport: "http" });
 });
 
 test("buildLlmMetricsReport aggregates task-level LLM correctness metrics", () => {
@@ -240,7 +254,7 @@ test("buildLlmMetricsReport aggregates task-level LLM correctness metrics", () =
 test("LLM metrics report schema validates generated reports", () => {
   const report = buildLlmMetricsReport(sampleLlmMetricsInput());
   const ajv = new Ajv({ strict: false });
-  addFormats(ajv);
+  formats.default(ajv);
   const validate = ajv.compile(LLM_METRICS_REPORT_SCHEMA);
 
   assert.equal(validate(report), true, JSON.stringify(validate.errors, null, 2));
@@ -474,6 +488,20 @@ test("isExpectedVerifyResult supports custom predicates", () => {
   );
 });
 
+test("runOperation reports each timed-out arm for reads and writes", async () => {
+  const client = new SdkClient({ name: "timeout", version: "0" });
+  client.callTool = async () => { throw new McpError(ErrorCode.RequestTimeout, "Request timed out"); };
+  for (const category of ["PURE_READ", "PAIRED_WRITE", "ONESHOT_WRITE"] as const) {
+    const result = await runOperation(
+      { name: "slow", category, args: () => ({}) },
+      "execute", {}, client, client, {}, undefined, {}, 1_000,
+    );
+    assert.equal(result.cls, category === "ONESHOT_WRITE" ? "MCPAQL_ERROR" : "BOTH_ERROR");
+    assert.match(result.detail ?? "", /mcpaql slow timed out after 1000ms/);
+    if (category !== "ONESHOT_WRITE") assert.match(result.detail ?? "", /official slow timed out after 1000ms/);
+  }
+});
+
 test("runOperation distinguishes null verify args from missing verify and leaves timing to the runner", async () => {
   const official = {
     async callTool() {
@@ -679,7 +707,7 @@ test("callMcpaql treats adapter-wrapped upstream errors as failed calls", async 
     },
   };
 
-  const result = await callMcpaql(client as Parameters<typeof callMcpaql>[0], "read", "get_thing", {}, 0);
+  const result = await callMcpaql(client as unknown as Client, "read", "get_thing", {}, 0);
 
   assert.equal(result.ok, false);
 });
@@ -829,15 +857,22 @@ test("runParitySuite runs a stdio upstream with per-arm sessions and no token", 
       name: "stdio-suite",
       upstreamStdio: { command: process.execPath, args: [STDIO_FIXTURE, "upstream"], env: { PARITY_FIXTURE_FLAG: "set" } },
       operations: [
-        { name: "open_session", category: "SKIP", note: "opened per arm by openSessions" },
+        { name: "open_session", category: "SKIP", args: () => null, note: "opened per arm by openSessions" },
         {
           name: "describe_session",
           category: "PURE_READ",
           args: (fixtures, variant) => ({ session_id: variant === "official" ? fixtures.official : fixtures.mcpaql }),
         },
-      ].map((op) => ({ args: () => null, ...op })) as Suite<SessionFixtures>["operations"],
+      ],
       async setupFixtures() { return {}; },
-      async openSessions(_fixtures, clients) { return openOn(clients); },
+      async openSessions(_fixtures, clients) {
+        const sessions = await openOn(clients);
+        const official = await callOfficial(clients.official, "describe_session", { session_id: sessions.official }, 5_000);
+        const adapter = await callMcpaql(clients.mcpaql, "read", "describe_session", { session_id: sessions.mcpaql }, 5_000);
+        assert.equal((extractOfficialPayload(official.raw) as { flag: string }).flag, "set");
+        assert.equal((extractMcpaqlPayload(adapter.envelope) as { flag: string }).flag, "set");
+        return sessions;
+      },
       async closeSessions(fixtures, clients) {
         closedWith = fixtures;
         await callOfficial(clients.official, "close_session", { session_id: fixtures.official }, 5_000);
@@ -850,7 +885,7 @@ test("runParitySuite runs a stdio upstream with per-arm sessions and no token", 
   assert.equal(report.upstreamTransport, "stdio");
   assert.equal(report.upstreamUrl, `stdio:${process.execPath}`);
   const describe = report.ops.find((op) => op.name === "describe_session");
-  // session_id differs per arm and is volatile; the suite env reached both arms.
+  // session_id differs per arm and is volatile.
   assert.equal(describe?.cls, "STRUCTURAL_PARITY", describe?.detail);
   assert.ok(closedWith?.official && closedWith.mcpaql && closedWith.official !== closedWith.mcpaql);
   assert.deepEqual(tornDownWith, closedWith);
@@ -880,6 +915,42 @@ test("runParitySuite closes sessions when opening them fails partway", async (t)
   assert.ok(closedWith?.official, "closeSessions sees the session recorded before the failure");
 });
 
+test("a stalled closeSessions cannot block either stdio client or fixture teardown", async (t) => {
+  const { root, schemaPath } = await stdioFixtureSchema(t);
+  const events: string[] = [];
+  const errors = t.mock.method(console, "error", () => {});
+  await runParitySuite(
+    {
+      name: "stdio-close-stalls",
+      upstreamStdio: { command: process.execPath, args: [STDIO_FIXTURE, "upstream"] },
+      operations: [],
+      async setupFixtures() { return {}; },
+      async openSessions(fixtures, clients) {
+        clients.official.onclose = () => events.push("official");
+        clients.mcpaql.onclose = () => events.push("mcpaql");
+        return fixtures;
+      },
+      async closeSessions() {
+        // Advance just the hook's deadline, leaving the real stdio transports on real timers.
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        return new Promise<void>((resolve) => {
+          setImmediate(() => {
+            t.mock.timers.tick(5_000);
+            t.mock.timers.reset();
+            // Release the hook after its deadline so a regression fails without hanging the test.
+            resolve();
+          });
+        });
+      },
+      async teardownFixtures() { events.push("teardown"); },
+    },
+    { adapterServerJs: STDIO_FIXTURE, schemaPath, reportPath: path.join(root, "report.json"), timeoutMs: 0 },
+  );
+  assert.match(errors.mock.calls[0].arguments.join(" "), /closeSessions timed out after 5000ms/);
+  assert.deepEqual(events.slice(0, 2).sort(), ["mcpaql", "official"]);
+  assert.equal(events[2], "teardown");
+});
+
 test("resolveUpstream needs exactly one upstream", () => {
   assert.throws(() => resolveUpstream({ name: "s" }), /needs upstreamUrl or upstreamStdio/);
   assert.throws(() => resolveUpstream({ name: "s", upstreamUrl: "https://x.test", upstreamStdio: { command: "x" } }), /sets both/);
@@ -893,22 +964,26 @@ test("call timeouts reset on progress, and the max total timeout cancels regardl
   await client.connect(transport);
   t.after(async () => { await client.close(); });
 
-  const withProgress = await callOfficial(client, "slow", { ms: 700, progress: true }, { timeoutMs: 300 });
-  assert.equal(withProgress.ok, true, withProgress.error);
-
-  const silent = await callOfficial(client, "slow", { ms: 700, progress: false }, { timeoutMs: 300 });
-  assert.equal(silent.ok, false);
-  assert.match(silent.error ?? "", /timed out/i);
-
-  const capped = await callOfficial(client, "slow", { ms: 1_500, progress: true }, { timeoutMs: 300, maxTotalTimeoutMs: 500 });
-  assert.equal(capped.ok, false);
-  assert.match(capped.error ?? "", /max total timeout of 500ms/);
-
-  // Through the adapter arm too: the progress token is forwarded and resets the deadline.
   const adapterTransport = new StdioClientTransport({ command: process.execPath, args: [STDIO_FIXTURE], stderr: "ignore" });
   const adapter = new SdkClient({ name: "timeouts-adapter", version: "0" });
   await adapter.connect(adapterTransport);
   t.after(async () => { await adapter.close(); });
-  const viaAdapter = await callMcpaql(adapter, "read", "slow", { ms: 700, progress: true }, { timeoutMs: 300 });
+
+  // The fixture reports every 100ms. Run the independent calls together so each
+  // deadline can tolerate many missed ticks without adding to the test duration.
+  const timeoutMs = 1_500;
+  const slow = { ms: 2_000, progress: true };
+  const [withProgress, viaAdapter, silent, capped] = await Promise.all([
+    callOfficial(client, "slow", slow, { timeoutMs }),
+    callMcpaql(adapter, "read", "slow", slow, { timeoutMs }),
+    callOfficial(client, "slow", { ...slow, progress: false }, { timeoutMs }),
+    callOfficial(client, "slow", slow, { timeoutMs, maxTotalTimeoutMs: 1_800 }),
+  ]);
+  assert.equal(withProgress.ok, true, withProgress.error);
   assert.equal(viaAdapter.ok, true, viaAdapter.error);
+  assert.equal(silent.ok, false);
+  assert.equal(silent.error, "official slow timed out after 1500ms");
+  assert.equal(capped.ok, false);
+  assert.match(capped.error ?? "", /official slow exceeded the max total timeout of 1800ms/);
+  assert.doesNotMatch(capped.error ?? "", /Error: /);
 });

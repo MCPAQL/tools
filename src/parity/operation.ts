@@ -65,7 +65,7 @@ export async function runOperation<F>(
     ]);
     const offP = extractOfficialPayload(off.raw);
     const mcpP = extractMcpaqlPayload(mcp.envelope);
-    const { cls, detail } = classify(off.ok, mcp.ok, offP, mcpP, normalizeOptions);
+    const { cls, detail } = classify(off.ok, mcp.ok, offP, mcpP, normalizeOptions, { official: off.error, mcpaql: mcp.error });
     return { name: spec.name, endpoint, category: cat, cls, detail, officialOk: off.ok, mcpaqlOk: mcp.ok };
   }
 
@@ -83,7 +83,7 @@ export async function runOperation<F>(
         ...(WRITE_VARIANT_NORMALIZE_OPTIONS.extraVolatileKeyPatterns ?? []),
         ...(normalizeOptions.extraVolatileKeyPatterns ?? []),
       ],
-    });
+    }, { official: off.error, mcpaql: mcp.error });
     return { name: spec.name, endpoint, category: cat, cls, detail, officialOk: off.ok, mcpaqlOk: mcp.ok };
   }
 
@@ -91,8 +91,10 @@ export async function runOperation<F>(
     const argsMcp = spec.args(fixtures, "mcpaql");
     if (!argsMcp) return { name: spec.name, endpoint, category: cat, cls: "SKIPPED", detail: "missing fixture" };
     const mcp = await callMcpaql(mcpaql, endpoint, spec.name, argsMcp, timeouts);
-    const mcpP = extractMcpaqlPayload(mcp.envelope);
-    if (!mcp.ok) return { name: spec.name, endpoint, category: cat, cls: "MCPAQL_ERROR", detail: (JSON.stringify(mcpP) ?? "<undefined>").slice(0, 200), mcpaqlOk: false };
+    if (!mcp.ok) {
+      const detail = mcp.error ?? (JSON.stringify(extractMcpaqlPayload(mcp.envelope)) ?? "<undefined>").slice(0, 200);
+      return { name: spec.name, endpoint, category: cat, cls: "MCPAQL_ERROR", detail, mcpaqlOk: false };
+    }
     if (spec.verify) {
       const vArgs = spec.verify.args(fixtures, "official");
       if (vArgs) {
