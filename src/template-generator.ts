@@ -194,10 +194,10 @@ export function generateTemplates(sdef: SdefParseResult): TemplateOverridesDocum
         }
         if (writeOp) {
           const { param, conversion } = writeValue(prop.type);
-          // The adapter substitutes JSON literals one parameter at a time.
-          // Use integer selectors and one unquoted value, last in params, so
-          // text cannot introduce another substitution. Keep the value first
-          // in the script, before any quoted strings (replaceAll's $-patterns).
+          // Keep value last in params, after integer selectors, so sequential
+          // interpolation cannot substitute a {{token}} introduced by user text.
+          // Templates require literal replacement, e.g. replaceAll(token, () => literal),
+          // to preserve $&, $$, $` and $' verbatim (MCPAQL/adapter-generator#77).
           templates[writeOp.operation_name] = {
             language: "JavaScript",
             endpoint: "UPDATE",

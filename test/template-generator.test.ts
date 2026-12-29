@@ -36,14 +36,14 @@ const dictionary = parseSdefXml(`<dictionary title="Test">
   </suite>
 </dictionary>`);
 
-// Mirror the adapter's sequential replacement of validated JSON literals.
+// Model the adapter's required sequential, literal substitution of JSON values.
 // Run the result against small JXA stand-ins, never a user's live application.
 function run(template: TemplateOverride, app: object, args: Record<string, unknown>, application = "Test") {
   let script = template.script;
   for (const [key, param] of Object.entries(template.params)) {
     const value = args[key] ?? param.default;
     assert.notEqual(value, undefined, key);
-    script = script.replaceAll(`{{${key}}}`, JSON.stringify(value));
+    script = script.replaceAll(`{{${key}}}`, () => JSON.stringify(value));
   }
   assert.doesNotMatch(script, /\{\{\w+\}\}/);
   const output = new Script(script).runInNewContext({
@@ -203,6 +203,28 @@ test("nested list declarations use JSON text and reject values with the wrong sh
   run(template, app, { value: "[25, 465]" });
   assert.deepEqual([...app.ports], [25, 465]);
   assert.throws(() => run(template, app, { value: "{}" }), /Expected JSON array/);
+});
+
+test("text, list and record updates preserve literal dollar sequences", () => {
+  const templates = checkTemplates(parseSdefXml(`<dictionary title="Test"><suite><class name="application">
+    <property name="name" type="text" access="w"/>
+    <property name="tags" type="list" access="w"/>
+    <property name="metadata" type="record" access="w"/>
+  </class></suite></dictionary>`));
+
+  for (const text of ["$&", "$$", "$`", "$'", "price $$100 $& $' $`"]) {
+    const app = { name: "", tags: [], metadata: {} };
+    assert.deepEqual(run(templates.set_application_name, app, { value: text }), { success: true });
+    assert.equal(app.name, text);
+
+    const tags = [text];
+    assert.deepEqual(run(templates.set_application_tags, app, { value: JSON.stringify(tags) }), { success: true });
+    assert.deepEqual([...app.tags], tags);
+
+    const metadata = { name: text };
+    assert.deepEqual(run(templates.set_application_metadata, app, { value: JSON.stringify(metadata) }), { success: true });
+    assert.deepEqual({ ...app.metadata }, metadata);
+  }
 });
 
 test("application names and text values cannot turn into code or additional substitutions", () => {
