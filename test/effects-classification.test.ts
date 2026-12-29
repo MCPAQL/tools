@@ -117,6 +117,32 @@ test("incomplete or malformed effect flags never lower the classification", () =
   assert.ok(partial.every((operation) => operation.endpoint_confidence === "low"));
 });
 
+test("incomplete flags credit the winning source and preserve both sets of review notes", () => {
+  const tools = [
+    { name: "assign_issue", effects: { executesForeignCode: true } },
+    { name: "merge_issue", effects: { writesFilesystem: true } },
+  ];
+  const { operations, warnings } = normalizeTools(tools);
+  const [published, heuristic] = operations;
+  assert.equal(published.endpoint, "EXECUTE");
+  assert.equal(heuristic.endpoint, "EXECUTE");
+  for (const [operation, source, nameNote, effectNote] of [
+    [published, "direct_source_metadata", /Assignment semantics/, /executesForeignCode\)/],
+    [heuristic, "heuristic_classification", /Action-oriented/, /effects\.writesFilesystem/],
+  ] as const) {
+    assert.equal(operation.provenance.inference_sources?.endpoint, source);
+    assert.equal(operation.provenance.inference_sources?.danger_level, source);
+    assert.equal(operation.endpoint_confidence, "low");
+    assert.equal(operation.review_reasons.length, 3);
+    assert.match(operation.review_reasons[0], /incomplete/);
+    assert.match(operation.review_reasons[1], nameNote);
+    assert.match(operation.review_reasons[2], effectNote);
+    const notes = warnings.filter((w) => w.tool === operation.source_tool_name);
+    assert.deepEqual(notes.map((w) => w.message), operation.review_reasons);
+    assert.deepEqual(notes.map((w) => w.heuristic), ["effect_classification", "endpoint_classification", "effect_classification"]);
+  }
+});
+
 test("an _meta effects path takes the rest as one reverse-DNS key, and an unused field is reported", () => {
   const tools = [{ name: "list_devices", description: "List", _meta: { "com.example/effects": { ...none, mutatesDevice: true } } }] as unknown as RawTool[];
   assert.equal(normalizeTools(tools, { effectsField: "_meta.com.example/effects" }).operations[0].endpoint, "EXECUTE");

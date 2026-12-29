@@ -54,19 +54,43 @@ export function deepRedact<T>(value: T): T {
 const SECRET_VALUE_PREFIX = /^(gh[opus]_|github_pat_|glpat-|sk-|xox[abprs]-|AIza[0-9A-Za-z_-]{20}|AKIA[0-9A-Z]{12})/;
 // Token boundaries exclude "-" and "_" so "postgres-sk-..." is not mistaken for an "sk-" key.
 const SECRET_EMBEDDED = /(?<![A-Za-z0-9_-])(?:(?:gh[opus]_|github_pat_|glpat-|sk-|xox[abprs]-)[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}(?![A-Za-z0-9]))/g;
-// URL userinfo, e.g. postgresql://user:password@host
-const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/@\s:]+:[^/@\s]+@/gi;
-// Flag names that carry a secret, including compound forms such as --github-token or --client-secret.
-const SECRET_FLAG_NAME = "--?[\\w-]*(?:token|secret|password|passwd|api[-_]?key|access[-_]?key|private[-_]?key|auth|bearer|credential)[\\w-]*";
-const SECRET_FLAG = new RegExp(`^${SECRET_FLAG_NAME}$`, "i");
-const SECRET_FLAG_ASSIGNMENT = new RegExp(`^(${SECRET_FLAG_NAME})=.+$`, "i");
-// Inline secrets inside a command string: secret flags followed by a value, and NAME=value env prefixes.
-const COMMAND_SECRET_FLAG = new RegExp(`(\\s|^)(${SECRET_FLAG_NAME})(=|\\s+)(?!<redacted>|-)\\S+`, "gi");
-const COMMAND_INLINE_ENV = /(^|\s)([A-Za-z_][A-Za-z0-9_]*)=(?!<redacted>)\S+/g;
-
-function redactEmbedded(value: string): string {
-  return value.replace(URL_USERINFO, "$1<redacted>@").replace(SECRET_EMBEDDED, "<redacted>");
+// Userinfo ends at the last @ in the authority, even when the password contains a raw @.
+export function redactUrlUserinfo(value: string, replacement = "<redacted>@"): string {
+  return value.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/?#\s]+@/gi, "$1" + replacement);
 }
+
+const SECRET_NAME = /token|secret|password|passwd|api[-_]?key|access[-_]?key|private[-_]?key|bearer|credential|authorization|(?:^|[-_])auth$/i;
+
+function isSecretFlag(word: string): boolean {
+  if (/^-k$/i.test(word)) return true;
+  const name = /^--?([\w-]+)$/.exec(word)?.[1];
+  return !!name && !/^no[-_]auth$/i.test(name) && SECRET_NAME.test(name);
+}
+
+function redactLaunchWord(word: string, previous: string, inCommand: boolean): string {
+  // A password can start with a dash. Only flags known to take secrets consume the next word.
+  if (isSecretFlag(previous)) return "<redacted>";
+  const equals = word.indexOf("=");
+  if (equals > 0 && isSecretFlag(word.slice(0, equals))) return word.slice(0, equals + 1) + "<redacted>";
+  if (/^-k./i.test(word)) return word.slice(0, 2) + "<redacted>";
+
+  const assignment = /^(--env=|-e)?([A-Za-z_][A-Za-z0-9_]*)=/.exec(word);
+  if (assignment) {
+    const [, prefix, name] = assignment;
+    // Keep masking shell environment prefixes. Docker -e/--env also carries ordinary settings.
+    const inline = inCommand && !prefix && previous !== "-e" && previous !== "--env";
+    if (inline || SECRET_NAME.test(name) || /^key$/i.test(name)) return assignment[0] + "<redacted>";
+  }
+  // A shell's -c argument can itself be a command. Mask the whole argument if it embeds a secret flag.
+  for (const [, flag] of word.matchAll(/(?:^|\s)(--?[\w-]+)(?=[\s=])/g)) {
+    if (isSecretFlag(flag)) return "<redacted>";
+  }
+  return redactUrlUserinfo(word).replace(SECRET_EMBEDDED, "<redacted>");
+}
+
+// Keep quoted and backslash-escaped spans in one word, including --flag="two words".
+// Matching the original text preserves quoting and whitespace on untouched launch arguments.
+const COMMAND_WORD = /(?:[^\s"'\\]|\\[\s\S]|"(?:[^"\\]|\\[\s\S])*(?:"|$)|'[^']*(?:'|$))+/g;
 
 /**
  * Stdio launch configs are written into committed discovery bundles and generated adapters,
@@ -77,22 +101,22 @@ function redactEmbedded(value: string): string {
  */
 export function redactStdioTransport(transport: Record<string, unknown>): Record<string, unknown> {
   const output = deepRedact(transport);
+  let previous = "";
+  function redactWord(word: string, inCommand: boolean): string {
+    const quoted = inCommand && (word[0] === '"' || word[0] === "'") && word.endsWith(word[0]);
+    const value = quoted ? word.slice(1, -1) : word;
+    const result = redactLaunchWord(value, previous, inCommand);
+    previous = value;
+    return result === value ? word : result;
+  }
   if (typeof transport.command === "string") {
-    output.command = redactEmbedded(transport.command)
-      .replace(COMMAND_SECRET_FLAG, "$1$2$3<redacted>")
-      .replace(COMMAND_INLINE_ENV, "$1$2=<redacted>");
+    output.command = transport.command.replace(COMMAND_WORD, (word) => redactWord(word, true));
   }
   if (Array.isArray(transport.args)) {
-    const args = transport.args as unknown[];
-    output.args = args.map((arg, index) => {
-      if (typeof arg !== "string") return arg;
-      const previous = args[index - 1];
-      // A following flag is not a value: "--no-auth --port 3000" keeps "--port".
-      if (typeof previous === "string" && SECRET_FLAG.test(previous) && !arg.startsWith("-")) return "<redacted>";
-      const assignment = SECRET_FLAG_ASSIGNMENT.exec(arg);
-      if (assignment) return `${assignment[1]}=<redacted>`;
-      return redactEmbedded(arg);
-    });
+    output.args = transport.args.map((arg) => typeof arg === "string" ? redactWord(arg, false) : arg);
+  }
+  if (typeof transport.cwd === "string" && path.win32.isAbsolute(transport.cwd)) {
+    output.cwd = "<redacted>";
   }
   if (transport.env !== undefined) {
     // Judged on the original values: deepRedact would already have rewritten secret-named keys.
@@ -163,9 +187,8 @@ export function parseArgs(argv: string[]): Record<string, string> {
 
     const key = token.slice(2);
     const value = argv[index + 1];
-    if (!value || value.startsWith("--")) {
-      output[key] = "true";
-      continue;
+    if (value === undefined || value.startsWith("--")) {
+      throw new Error(`Missing value for ${token}.`);
     }
 
     output[key] = value;

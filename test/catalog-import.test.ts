@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,14 +8,15 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { importToolCatalog, measureCatalogFootprint, parseToolCatalog } from "../src/catalog-import.js";
-import { assembleBundle, type RawTool } from "../src/interrogate.js";
+import { assembleBundle, loadConfig, type RawTool } from "../src/interrogate.js";
+import { parseArgs } from "../src/shared.js";
 import type { InterrogationConfig } from "../src/types.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 // Shaped like a zod-generated catalog: properties are $refs into $defs, and entries carry vendor fields.
-const tools = [
+const tools: Array<RawTool & Record<string, unknown>> = [
   {
     name: "inspect_binary",
     title: "Inspect binary",
@@ -82,14 +83,14 @@ test("measureCatalogFootprint sizes whole tools/list entries and only wire field
     JSON.stringify(Object.fromEntries(["name", "title", "description", "inputSchema", "outputSchema", "annotations", "icons", "execution", "_meta"]
       .filter((key) => tool[key] !== undefined).map((key) => [key, tool[key]])));
   assert.equal(
-    measureCatalogFootprint(tools as RawTool[], "tools_list").total_chars,
+    measureCatalogFootprint(tools, "tools_list").total_chars,
     JSON.stringify(tools[0]).length + JSON.stringify(tools[1]).length,
   );
   const withMeta = [{ ...tools[0], _meta: { "example/x": "y".repeat(100) } }] as unknown as RawTool[];
   assert.equal(measureCatalogFootprint(withMeta, "catalog").total_chars, wire(withMeta[0] as unknown as Record<string, unknown>).length);
   assert.equal(measureCatalogFootprint([{ name: "q", description: 'a\n"b"' }] as RawTool[]).description_chars, JSON.stringify('a\n"b"').length);
 
-  const footprint = measureCatalogFootprint(tools as RawTool[], "catalog");
+  const footprint = measureCatalogFootprint(tools, "catalog");
   assert.deepEqual(footprint, {
     tool_count: 2,
     total_chars: wire(tools[0]).length + wire(tools[1]).length,
@@ -217,10 +218,54 @@ test("$ref resolution ignores inherited names and survives cycles", () => {
   assert.equal(byName.legacy.minimum, 1);
 });
 
-test("offline import normalizes exactly like live interrogation for the same tools", () => {
+test("offline import retains the shared bundle's normalization and launch warnings", () => {
   const imported = importToolCatalog({ config: stdioConfig, catalogText: JSON.stringify({ tools }) });
-  const live = assembleBundle({ config: stdioConfig, tools: tools as RawTool[] });
-  assert.deepEqual(imported.normalized_bundle, live.normalized_bundle);
+  const assembled = assembleBundle({ config: stdioConfig, tools });
+  assert.deepEqual(imported.normalized_bundle, assembled.normalized_bundle);
+  assert.equal(imported.normalized_bundle.warnings.filter((w) => w.code === "LAUNCH_CONFIG_REDACTED").length, 1);
+});
+
+test("parseArgs rejects missing values and preserves an explicitly empty optional string", () => {
+  assert.throws(() => parseArgs(["--out"]), /Missing value for --out/);
+  assert.throws(() => parseArgs(["--config", "--out", "dir"]), /Missing value for --config/);
+  assert.deepEqual(parseArgs(["--server-name", "", "--server-version", "1"]), { "server-name": "", "server-version": "1" });
+});
+
+test("mcpaql-import-catalog fails before writing when --out has no value", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mcpaql-missing-out-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(path.join(dir, "config.json"), JSON.stringify(stdioConfig));
+  await writeFile(path.join(dir, "catalog.json"), "[]");
+  await assert.rejects(execFileAsync(process.execPath, [
+    "--import", import.meta.resolve("tsx"), path.join(repoRoot, "src/catalog-cli.ts"),
+    "--config", "config.json", "--catalog", "catalog.json", "--out",
+  ], { cwd: dir }), /Missing value for --out/);
+  assert.deepEqual((await readdir(dir)).sort(), ["catalog.json", "config.json"]);
+});
+
+test("loadConfig accepts stdio without a URL and validates stdio launch fields and HTTP URLs", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mcpaql-config-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "config.json");
+  const load = async (transport: unknown, server_url?: unknown) => {
+    await writeFile(file, JSON.stringify({ name: "local service", transport, server_url }));
+    return loadConfig(file);
+  };
+  const stdio = { type: "stdio", command: "node", args: ["server.js", ""], env: { MODE: "test" } };
+  const config = await load(stdio);
+  assert.equal(importToolCatalog({ config, catalogText: "[]" }).source.server_url, "stdio://local%20service");
+  assert.equal((await load(stdio, "stdio://explicit")).server_url, "stdio://explicit");
+  for (const args of ["--verbose", {}, ["ok", 1], [null], null]) {
+    await assert.rejects(load({ ...stdio, args }), /'args' must be an array of strings/);
+  }
+  for (const env of ["A=B", ["A=B"], null, { MODE: 1 }, { MODE: null }, { MODE: {} }]) {
+    await assert.rejects(load({ ...stdio, env }), /'env' must be a plain object of strings/);
+  }
+  await assert.rejects(load({ ...stdio, cwd: 42 }), /'cwd'/);
+  await assert.rejects(load({ ...stdio, command: " " }), /'command'/);
+  for (const url of [undefined, " ", null, 1]) {
+    await assert.rejects(load({ type: "streamable_http" }, url), /'server_url'/);
+  }
 });
 
 test("mcpaql-import-catalog CLI writes the bundle and reports the footprint", async (t) => {
