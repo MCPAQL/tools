@@ -375,13 +375,16 @@ export function assembleBundle(options: {
 }
 
 async function resolveAuthHeaders(config: InterrogationConfig): Promise<Record<string, string>> {
-  const headers: Record<string, string> = resolveHeaderEnv(config.headers ?? {});
-
-  if (!config.auth || config.auth.type !== "bearer") {
-    return headers;
+  const configuredHeaders = config.headers ?? {};
+  if (config.auth?.type !== "bearer") {
+    return resolveHeaderEnv(configuredHeaders);
   }
 
   const header = config.auth.header ?? "Authorization";
+  // Drop every casing of the header bearer auth replaces before resolving placeholders.
+  const lowerHeader = header.toLowerCase();
+  const otherHeaders = Object.entries(configuredHeaders).filter(([name]) => name.toLowerCase() !== lowerHeader);
+  const headers = resolveHeaderEnv(Object.fromEntries(otherHeaders));
   const prefix = config.auth.prefix ?? "Bearer ";
   let token: string | undefined;
 
