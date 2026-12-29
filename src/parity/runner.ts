@@ -4,7 +4,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { resolveHeaderEnv, withTimeout, writeJsonFile } from "../shared.js";
 import { DEFAULT_TIMEOUT_MS, loadAdapterMetadata, resolveAdapterPaths } from "./metadata.js";
-import { runOperation } from "./operation.js";
+import { runOperation, validateVolatileKeys } from "./operation.js";
 import type { OpResult, ParityClients, RunOptions, RunReport, StdioUpstream, Suite } from "./types.js";
 
 type UntimedOpResult = Omit<OpResult, "ms">;
@@ -18,6 +18,8 @@ export async function runParitySuite<F>(
   suite: Suite<F>,
   options: RunOptions<F>,
 ): Promise<CurrentRunReport> {
+  // Reject invalid JavaScript suite configuration before fixtures or writes have side effects.
+  for (const spec of suite.operations) validateVolatileKeys(spec);
   const upstream = resolveUpstream(suite);
   const token = suite.tokenEnv ? process.env[suite.tokenEnv] : undefined;
   if (upstream.transport === "http") {
