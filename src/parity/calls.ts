@@ -1,5 +1,6 @@
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { CallTimeouts, Endpoint } from "./types.js";
 
 // Timers fire at once for delays above 2^31 - 1 ms, so "no timeout" is the largest safe delay.
@@ -12,22 +13,29 @@ const MAX_TIMER_MS = 2_147_483_647;
  */
 async function withCallOptions<T>(timeouts: CallTimeouts | number, label: string, run: (options: RequestOptions) => Promise<T>): Promise<T> {
   const { timeoutMs, maxTotalTimeoutMs } = typeof timeouts === "number" ? { timeoutMs: timeouts, maxTotalTimeoutMs: undefined } : timeouts;
+  const timeout = timeoutMs > 0 ? Math.min(timeoutMs, MAX_TIMER_MS) : MAX_TIMER_MS;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   if (maxTotalTimeoutMs !== undefined && maxTotalTimeoutMs > 0) {
     timer = setTimeout(
-      () => controller.abort(new Error(`${label} exceeded the max total timeout of ${maxTotalTimeoutMs}ms`)),
+      () => controller.abort(`${label} exceeded the max total timeout of ${maxTotalTimeoutMs}ms`),
       Math.min(maxTotalTimeoutMs, MAX_TIMER_MS),
     );
   }
   try {
     return await run({
-      timeout: timeoutMs > 0 ? Math.min(timeoutMs, MAX_TIMER_MS) : MAX_TIMER_MS,
+      timeout,
       resetTimeoutOnProgress: true,
       // Supplying onprogress makes the SDK send a progress token, so the server reports progress.
       onprogress: () => undefined,
       signal: controller.signal,
     });
+  } catch (error) {
+    // The SDK also uses RequestTimeout for our explicit abort, which already has a reason.
+    if (!controller.signal.aborted && error instanceof McpError && error.code === ErrorCode.RequestTimeout) {
+      throw new Error(`${label} timed out after ${timeout}ms`, { cause: error });
+    }
+    throw error;
   } finally {
     if (timer) clearTimeout(timer);
   }

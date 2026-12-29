@@ -2,21 +2,28 @@ import { readFile } from "node:fs/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { resolveHeaderEnv, writeJsonFile } from "../shared.js";
+import { resolveHeaderEnv, withTimeout, writeJsonFile } from "../shared.js";
 import { DEFAULT_TIMEOUT_MS, loadAdapterMetadata, resolveAdapterPaths } from "./metadata.js";
 import { runOperation } from "./operation.js";
 import type { OpResult, ParityClients, RunOptions, RunReport, StdioUpstream, Suite } from "./types.js";
 
 type UntimedOpResult = Omit<OpResult, "ms">;
 type ClosableClient = Pick<Client, "close">;
+type CurrentRunReport = RunReport & { upstreamTransport: ResolvedUpstream["transport"] };
+
+// Cleanup must stay bounded even when the suite disables per-call deadlines.
+const CLOSE_SESSIONS_TIMEOUT_MS = 5_000;
 
 export async function runParitySuite<F>(
   suite: Suite<F>,
   options: RunOptions<F>,
-): Promise<RunReport> {
+): Promise<CurrentRunReport> {
   const upstream = resolveUpstream(suite);
   const token = suite.tokenEnv ? process.env[suite.tokenEnv] : undefined;
-  if (upstream.transport === "http" && !token) throw new Error(`Token env var "${suite.tokenEnv ?? "<tokenEnv>"}" not set.`);
+  if (upstream.transport === "http") {
+    if (!suite.tokenEnv) throw new Error(`Suite "${suite.name}": tokenEnv is required for HTTP upstreams.`);
+    if (!token) throw new Error(`Token env var "${suite.tokenEnv}" not set.`);
+  }
   const timeouts = { timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS, maxTotalTimeoutMs: options.maxTotalTimeoutMs };
   const adapterPaths = resolveAdapterPaths(options);
   const { schema, adapterOps, paramMappings, upstreamToolNames } = await loadAdapterMetadata(adapterPaths);
@@ -104,7 +111,11 @@ export async function runParitySuite<F>(
     }
   } finally {
     if (sessionsOpen && suite.closeSessions) {
-      try { await suite.closeSessions(fixtures, clients); } catch (e) { console.error(`[${suite.name}] closing sessions failed:`, (e as Error).message); }
+      try {
+        await withTimeout(suite.closeSessions(fixtures, clients), CLOSE_SESSIONS_TIMEOUT_MS, "closeSessions");
+      } catch (error) {
+        console.error(`[${suite.name}] closing sessions failed:`, error instanceof Error ? error.message : String(error));
+      }
     }
     await closeParityClients(official, mcpaql);
     if (!options.skipTeardown && !options.reuseFixtures) {
@@ -112,7 +123,7 @@ export async function runParitySuite<F>(
     }
   }
 
-  const report: RunReport = {
+  const report: CurrentRunReport = {
     suite: suite.name,
     startedAt,
     finishedAt: new Date().toISOString(),
@@ -155,7 +166,7 @@ function harnessEnvironment(stdio: StdioUpstream | undefined): Record<string, st
   return { ...env, ...(stdio?.env ?? {}) };
 }
 
-export async function writeRunReport(reportPath: string, report: RunReport): Promise<void> {
+export async function writeRunReport(reportPath: string, report: CurrentRunReport): Promise<void> {
   await writeJsonFile(reportPath, report);
 }
 

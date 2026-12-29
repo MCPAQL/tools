@@ -27,7 +27,7 @@ Options:
   --adapter-cwd <path>      Override adapter process working directory
   --timeout-ms <number>     Per-operation timeout, reset by progress. Default: 30000. Use 0 to disable
   --max-total-timeout-ms <number>
-                            Hard cap per operation regardless of progress; the call is cancelled
+                            Cancel each call at this limit regardless of progress. Off by default.
   --reuse-fixtures <json>   Reuse fixture JSON instead of running setupFixtures()
   --llm-metrics-input <json>
                             Normalize captured LLM task metrics from this JSON file
