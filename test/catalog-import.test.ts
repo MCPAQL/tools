@@ -290,7 +290,91 @@ test("mcpaql-import-catalog CLI writes the bundle and reports the footprint", as
   assert.equal(raw.length, 2);
 });
 
-test("live interrogation refuses stdio configs with a pointer to the importer", async () => {
-  const { interrogateServer } = await import("../src/interrogate.js");
-  await assert.rejects(interrogateServer(stdioConfig), /mcpaql-import-catalog/);
+test("catalog wrappers preserve server metadata, overrides, raw definitions and partial-page provenance", () => {
+  const serverInfo = { name: "local", version: "2.0.0", title: "Local server" };
+  for (const catalog of [
+    { server: serverInfo, tools },
+    { jsonrpc: "2.0", id: 1, result: { tools, serverInfo } },
+    { serverInfo, catalog: { tools } },
+    { catalog: { server: serverInfo, tools } },
+    { server: serverInfo, catalog: tools },
+  ]) {
+    const bundle = importToolCatalog({
+      config: stdioConfig, catalogText: JSON.stringify(catalog), server: { version: "3" },
+    });
+    assert.deepEqual(bundle.source.server, { ...serverInfo, version: "3" });
+    assert.deepEqual(bundle.raw_capture.tools, tools);
+  }
+  const partial = importToolCatalog({
+    config: stdioConfig, catalogText: JSON.stringify({ result: { tools, nextCursor: "page2" } }),
+  });
+  assert.ok(partial.normalized_bundle.warnings.some((warning) => warning.code === "CATALOG_PARTIAL"));
+});
+
+test("offline import rejects malformed JSON, ambiguous wrappers, invalid metadata and malformed tools", () => {
+  const load = (catalogText: string | Uint8Array) => importToolCatalog({ config: stdioConfig, catalogText });
+  assert.throws(() => load('{"tools": ['), /not valid JSON/);
+  assert.throws(() => load(Buffer.from([0xff])), /not valid JSON/);
+  for (const value of [
+    null, "tools", { result: [] }, { result: { tools: null } }, { catalog: { tools: {} } }, { tools: "[]" },
+    { tools: false, catalog: [] }, { result: { tools: [] }, tools: [] }, { result: { tools }, error: {} },
+    { jsonrpc: "1.0", result: { tools } }, { catalog: { tools, result: { tools: [] } } },
+    { tools, serverInfo: [] }, { tools, server: { version: 1 } }, { tools, nextCursor: {} },
+    [null], ["x"], [{ name: " " }], [{ name: "x", description: 4 }], [{ name: "x", annotations: [] }],
+    [{ name: "x", inputSchema: [] }], [{ name: "x", inputSchema: { type: "object", required: "x" } }],
+    [{ name: "x", outputSchema: { type: "number" } }],
+  ]) {
+    assert.throws(() => load(JSON.stringify(value)), /catalog/i);
+  }
+});
+
+test("catalog parsing rejects inherited fields and unsafe keys at any depth", () => {
+  assert.throws(() => parseToolCatalog(Object.create({ tools })), /Catalog must be/);
+  assert.throws(() => parseToolCatalog([Object.create({ name: "inherited" })]), /no tool name/);
+  for (const key of ["__proto__", "prototype", "constructor"]) {
+    const catalogText = JSON.stringify({ result: { tools: [{ name: "x", _meta: { [key]: { polluted: true } } }] } });
+    assert.throws(() => importToolCatalog({ config: stdioConfig, catalogText }), /Unsafe catalog key/);
+  }
+  assert.equal(Object.hasOwn(Object.prototype, "polluted"), false);
+});
+
+test("measure counts compact JSON UTF-16 units, escaped descriptions and missing fields exactly", () => {
+  const entries = [{
+    name: "t",
+    description: 'A😄\n"',
+    inputSchema: { type: "object" },
+    outputSchema: { type: "object", properties: { x: { type: "string" } } },
+  }, { name: "a" }];
+  assert.deepEqual(measureCatalogFootprint(entries), {
+    tool_count: 2, total_chars: 150, description_chars: 9, input_schema_chars: 17, output_schema_chars: 54,
+  });
+  assert.deepEqual(measureCatalogFootprint([]), {
+    tool_count: 0, total_chars: 0, description_chars: 0, input_schema_chars: 0, output_schema_chars: 0,
+  });
+});
+
+test("import and measure read a wrapped dump without launching the configured server or resolving secrets", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mcpaql-offline-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const catalog = path.join(dir, "dump.json");
+  const file = path.join(dir, "config.json");
+  const marker = path.join(dir, "started");
+  await writeFile(file, JSON.stringify({
+    name: "offline",
+    transport: {
+      type: "stdio", command: process.execPath,
+      args: ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker],
+      env: { KEY: "${env:UNSET_OFFLINE_KEY}" },
+    },
+  }));
+  await writeFile(catalog, JSON.stringify({ serverInfo: { name: "dump", version: "1" }, result: { tools } }));
+  const run = (cli: string, ...args: string[]) => execFileAsync(process.execPath,
+    ["--import", "tsx", cli, "--catalog", catalog, ...args], { cwd: repoRoot });
+  const imported = await run("src/catalog-cli.ts", "--config", file, "--out", dir, "--server-version", "2");
+  const measured = await run("src/measure-cli.ts");
+  const bundle = JSON.parse(await readFile(path.join(dir, "discovery-bundle.json"), "utf8"));
+  assert.deepEqual(bundle.source.server, { name: "dump", version: "2" });
+  assert.deepEqual(JSON.parse(measured.stdout), measureCatalogFootprint(tools));
+  assert.deepEqual(JSON.parse(imported.stdout).footprint, JSON.parse(measured.stdout));
+  assert.ok(!(await readdir(dir)).includes("started"));
 });

@@ -51,7 +51,7 @@ export async function loadAdapterMetadata(paths: Pick<ResolvedAdapterPaths, "sch
     }
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw new Error(`Failed to load adapter provenance "${paths.provenancePath}": ${(e as Error).message}`);
+      throw new Error(`Failed to load adapter provenance "${paths.provenancePath}": ${(e as Error).message}`, { cause: e });
     }
     // Missing provenance is optional for older generated adapters.
   }

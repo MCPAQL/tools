@@ -3,6 +3,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { readFile } from "node:fs/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ListToolsResultSchema, PaginatedResultSchema } from "@modelcontextprotocol/sdk/types.js";
 
 import type {
   DangerLevel,
@@ -15,9 +16,11 @@ import type {
   NormalizedOperation,
 } from "./types.js";
 import { resolveParamSchema, type InputSchema } from "./input-schema.js";
+import { discoveryStdioTransport, validateStdioConfig } from "./discovery-stdio.js";
+import { measureCatalogFootprint, type CatalogFormat } from "./measure.js";
 import { annotationConflicts, classifyFromEffects, moreSevere, readEffectFlags } from "./effects-classification.js";
 import {
-  deepRedact, normalizeSnakeCase, parseJsonText, redactStdioTransport, redactUrlUserinfo,
+  DEFAULT_TIMEOUT_MS, deepRedact, normalizeSnakeCase, parseJsonText, redactStdioTransport, redactUrlUserinfo,
   resolveHeaderEnv, withTimeout, writeJsonFile,
 } from "./shared.js";
 
@@ -28,6 +31,7 @@ export interface RawTool {
   description?: string;
   annotations?: Record<string, unknown>;
   inputSchema?: InputSchema;
+  outputSchema?: Record<string, unknown>;
 }
 
 function serverUrl(config: InterrogationConfig): string {
@@ -47,20 +51,7 @@ function validateConfig(config: InterrogationConfig): void {
 
   const { transport } = config;
   if (transport?.type === "stdio") {
-    if (typeof transport.command !== "string" || !transport.command.trim()) {
-      throw new Error("stdio transport requires a non-empty 'command'.");
-    }
-    const { args, env, cwd } = transport;
-    if (args !== undefined && (!Array.isArray(args) || !args.every((arg) => typeof arg === "string"))) {
-      throw new Error("stdio transport 'args' must be an array of strings.");
-    }
-    if (env !== undefined && (!env || typeof env !== "object" || Object.getPrototypeOf(env) !== Object.prototype
-      || !Object.values(env).every((value) => typeof value === "string"))) {
-      throw new Error("stdio transport 'env' must be a plain object of strings.");
-    }
-    if (cwd !== undefined && typeof cwd !== "string") {
-      throw new Error("stdio transport 'cwd' must be a string.");
-    }
+    validateStdioConfig(transport);
   } else if (transport?.type !== "streamable_http") {
     throw new Error(`Unsupported transport type '${String((transport as { type?: unknown })?.type)}'.`);
   }
@@ -342,6 +333,7 @@ function redactCaptureConfig(config: InterrogationConfig, warnings: DiscoveryWar
 export function assembleBundle(options: {
   config: InterrogationConfig;
   tools: RawTool[];
+  format?: CatalogFormat;
   server?: DiscoveryBundle["source"]["server"];
   capturedAt?: string;
   rawCaptureExtras?: Record<string, unknown>;
@@ -369,6 +361,7 @@ export function assembleBundle(options: {
     },
     raw_capture: {
       tools,
+      footprint: measureCatalogFootprint(tools, options.format),
       ...options.rawCaptureExtras,
     },
     normalized_bundle: normalized,
@@ -416,73 +409,92 @@ export async function loadConfig(configPath: string): Promise<InterrogationConfi
   return config;
 }
 
-async function listAllTools(client: Client): Promise<{
-  tools: RawTool[];
-  page_count: number;
-  pages: Array<{ cursor: string | null; next_cursor: string | null; tool_count: number }>;
-}> {
+async function listAllTools(client: Client, nextSignal: () => AbortSignal) {
   const tools: RawTool[] = [];
   const pages: Array<{ cursor: string | null; next_cursor: string | null; tool_count: number }> = [];
+  const cursors = new Set<string>();
   let cursor: string | undefined;
 
   for (;;) {
-    const response = await withTimeout(
-      client.listTools(cursor ? { cursor } : undefined),
-      undefined,
-      "tools/list",
+    const response = await client.request(
+      { method: "tools/list", params: cursor ? { cursor } : undefined },
+      PaginatedResultSchema,
+      { signal: nextSignal(), timeout: DEFAULT_TIMEOUT_MS },
     );
-    const pageTools = (response.tools ?? []) as unknown as RawTool[];
-    tools.push(...pageTools);
+    // Validate with the SDK, but keep the original definitions. listTools()
+    // strips vendor fields and compiles output schemas for future tools/call.
+    ListToolsResultSchema.parse(response);
+    const page = response.tools as RawTool[];
+    for (const tool of page) tools.push(tool);
     pages.push({
       cursor: cursor ?? null,
       next_cursor: response.nextCursor ?? null,
-      tool_count: pageTools.length,
+      tool_count: page.length,
     });
 
-    if (!response.nextCursor) {
-      break;
-    }
-
     cursor = response.nextCursor;
+    if (!cursor) break;
+    if (cursors.has(cursor)) throw new Error("tools/list returned a repeated cursor.");
+    cursors.add(cursor);
   }
-
-  return {
-    tools,
-    page_count: pages.length,
-    pages,
-  };
+  return { tools, pages };
 }
 
-export async function interrogateServer(config: InterrogationConfig): Promise<DiscoveryBundle> {
-  if (config.transport.type !== "streamable_http") {
-    throw new Error("Live interrogation supports streamable_http only; for stdio servers, import a tools/list catalog with mcpaql-import-catalog.");
-  }
-  const requestHeaders = await resolveAuthHeaders(config);
+export async function interrogateServer(config: InterrogationConfig, signal?: AbortSignal): Promise<DiscoveryBundle> {
+  validateConfig(config);
+  signal?.throwIfAborted();
   const client = new Client({ name: "mcpaql-interrogate", version: "0.1.0" });
-  const transport = new StreamableHTTPClientTransport(new URL(serverUrl(config)), {
-    requestInit: {
-      headers: requestHeaders,
-    },
+  const transport = config.transport.type === "stdio"
+    ? discoveryStdioTransport(config.transport)
+    : new StreamableHTTPClientTransport(new URL(serverUrl(config)), {
+        requestInit: { headers: await resolveAuthHeaders(config) },
+      });
+
+  // The SDK keeps a timer and an abort listener per RPC. Give only the
+  // outstanding request a live signal, even across a long list of pages.
+  let active = new AbortController();
+  // Race fatal errors instead of aborting on the wire. In particular the
+  // initialize request must never receive notifications/cancelled.
+  let cancel: (() => void) | undefined;
+  const failed = new Promise<never>((_, reject) => {
+    if (config.transport.type === "stdio") client.onerror = reject;
+    cancel = () => reject(signal?.reason);
+    signal?.addEventListener("abort", cancel, { once: true });
   });
+  async function discover() {
+    // Client.connect performs initialize and notifications/initialized.
+    await client.connect(transport, { signal: active.signal });
+    return listAllTools(client, () => {
+      active = new AbortController();
+      return active.signal;
+    });
+  }
 
   try {
-    await client.connect(transport);
-    const toolsCapture = await listAllTools(client);
+    const result = Promise.race([discover(), failed]);
+    const capture = config.transport.type === "stdio"
+      ? await withTimeout(result, config.transport.timeout_ms, "stdio interrogation")
+      : await result;
+    const server = client.getServerVersion();
     return assembleBundle({
       config,
-      tools: toolsCapture.tools,
-      server: {
-        name: client.getServerVersion()?.name,
-        version: client.getServerVersion()?.version,
-        title: client.getServerVersion()?.title,
+      tools: capture.tools,
+      server: server && {
+        name: server.name,
+        version: server.version,
+        ...(server.title !== undefined && { title: server.title }),
       },
       rawCaptureExtras: {
-        list_tools_page_count: toolsCapture.page_count,
-        list_tools_pages: toolsCapture.pages,
+        list_tools_page_count: capture.pages.length,
+        list_tools_pages: capture.pages,
       },
     });
   } finally {
+    if (cancel) signal?.removeEventListener("abort", cancel);
     await transport.close();
+    // Closing a transport rejects outstanding RPCs but does not clear the
+    // SDK request timer. Abort after close to avoid sending another message.
+    active.abort();
   }
 }
 

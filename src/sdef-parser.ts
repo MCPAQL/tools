@@ -20,7 +20,6 @@ import type {
   DiscoveryParam,
   DiscoveryWarning,
   EndpointCategory,
-  InferenceSource,
   NormalizedOperation,
 } from "./types.js";
 import { normalizeSnakeCase } from "./shared.js";

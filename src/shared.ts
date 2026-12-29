@@ -148,7 +148,7 @@ export function parseJsonText<T>(text: string, label: string): T {
     return JSON.parse(text) as T;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`${label} returned malformed JSON: ${detail}`);
+    throw new Error(`${label} returned malformed JSON: ${detail}`, { cause: error });
   }
 }
 

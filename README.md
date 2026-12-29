@@ -2,8 +2,8 @@
 
 ## Discovery
 
-Use `npm run interrogate -- --config server.json --out capture` to list tools on a live streamable HTTP server.
-Set `server_url` and provide any required HTTP headers in `server.json`.
+Use `npm run interrogate -- --config server.json --out capture` to list tools on a live
+streamable HTTP or stdio server. For HTTP, set `server_url` and any required headers.
 
 ```json
 {
@@ -21,11 +21,11 @@ preserves the placeholder in `source.capture_config_redacted.headers`, including
 Literal authorization values are redacted. Partial strings such as `Bearer ${env:X}` do
 not expand.
 
-### Import a catalog
+### Interrogate a local server
 
-Use `npm run import-catalog -- --config server.json --catalog tools.json --out capture`
-to import a saved `tools/list` result, tool array or vendor catalog without starting the server.
-For a stdio server, use a launch configuration like this one.
+Live stdio discovery executes the configured program. Use a trusted, pinned executable
+and put each argument in `args`. For example, point Node at a local server installed
+from a lockfile.
 
 ```json
 {
@@ -35,19 +35,47 @@ For a stdio server, use a launch configuration like this one.
     "command": "node",
     "args": ["server.js"],
     "cwd": "./service",
+    "timeout_ms": 30000,
     "env": { "API_KEY": "${env:SERVICE_API_KEY}" }
   }
 }
 ```
 
+Discovery spawns the executable directly with no shell. For `npx`, specify an exact
+version, for example `["-y", "@example/server@1.2.3"]`. The child receives the MCP
+SDK's minimal environment plus variables named in `env_passthrough` and string values
+from `env`. An exact `${env:VAR}` reference must resolve at launch time. HTTP auth
+commands and headers are unused for stdio.
+
+The default 30-second deadline covers initialization and all `tools/list` pages.
+Discovery closes stdin after listing, then escalates to SIGTERM and SIGKILL if needed.
 For stdio, `server_url` is optional and defaults to `stdio://<name>` in the bundle.
-`args` must be an array of strings and `env` must be an object with string values.
 Use relative working directories and exact environment references. Discovery replaces
 absolute `cwd` paths, literal `env` values and detected launch credentials with
 `<redacted>`. A `LAUNCH_CONFIG_REDACTED` warning means the captured launch settings
 changed. Review them and recapture before generating an adapter.
 
-Both commands write `discovery-bundle.json`, `raw-tools-list.json`, `warnings.json`
+### Import or measure a saved catalog
+
+Run `npm run import-catalog -- --config server.json --catalog tools.json --out capture`
+to build a bundle offline. The config describes the eventual adapter upstream. Import
+never starts it, runs auth commands or resolves environment references.
+
+The file can contain a `{ "tools": [...] }` result, a JSON-RPC response with
+`result.tools`, a bare tool array, or a vendor wrapper with `catalog` or
+`catalog.tools`. Optional `server` or `serverInfo` metadata supplies the name,
+version and title. Use `--server-name` or `--server-version` to override individual
+fields. A remaining `nextCursor` produces a `CATALOG_PARTIAL` warning.
+
+For counts alone, run `npm run measure -- --catalog tools.json`. It prints the same
+footprint stored in `raw_capture.footprint` by both discovery commands. Counts use
+compact `JSON.stringify` UTF-16 code units. The three field counts cover serialized
+`description`, `inputSchema` and `outputSchema` values, including quotes and escapes.
+Missing fields count as zero. The total sums complete tool definitions, including
+names, keys and punctuation, excluding the enclosing array and response wrapper.
+For vendor `catalog` entries only MCP wire fields count toward the total.
+
+Both discovery commands write `discovery-bundle.json`, `raw-tools-list.json`, `warnings.json`
 and `capture-metadata.json` to the output directory. The bundle retains original
 tool schemas alongside the normalized parameters. When a schema omits `$schema`,
 discovery treats references into `definitions` as Draft-07 and applies modern
