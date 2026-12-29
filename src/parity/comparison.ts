@@ -4,32 +4,36 @@ export interface NormalizeOptions {
   extraVolatileKeyPatterns?: readonly RegExp[];
 }
 
+interface ComparisonOptions extends NormalizeOptions {
+  volatileKeys?: ReadonlySet<string>;
+}
+
 const VOLATILE_KEY_PATTERNS = [
   /(^|_)id$/i, /^node_id$/i, /(^|_)url$/i, /^etag$/i, /^sha$/i,
   /^htmlUrl$/i, /^html_url$/i,
   /^created_at$/i, /^updated_at$/i, /^modified_at$/i, /^pushed_at$/i, /^merged_at$/i, /^closed_at$/i, /^last_modified$/i,
   /^date$/i,
   /^x-github-/i, /^request_id$/i,
-  // Server-side timing fields differ between any two calls and carry no parity signal.
-  /(^|_)duration_ms$/i,
+  // Only known call timings are volatile. A media or task duration is part of the result.
+  /^duration_ms$/i, /^search_duration_ms$/i, /^execution_duration_ms$/i, /^request_duration_ms$/i, /^elapsed_ms$/i,
 ];
 
 export const WRITE_VARIANT_NORMALIZE_OPTIONS: NormalizeOptions = {
   extraVolatileKeyPatterns: [/^number$/i, /^size$/i],
 };
 
-function isVolatileKey(key: string, options: NormalizeOptions = {}): boolean {
-  return [...VOLATILE_KEY_PATTERNS, ...(options.extraVolatileKeyPatterns ?? [])].some((rx) => rx.test(key));
+function isVolatileKey(key: string, options: ComparisonOptions): boolean {
+  return options.volatileKeys?.has(key)
+    || VOLATILE_KEY_PATTERNS.some((rx) => rx.test(key))
+    || (options.extraVolatileKeyPatterns?.some((rx) => rx.test(key)) ?? false);
 }
 
-export function normalize(value: unknown, options: NormalizeOptions = {}): unknown {
+export function normalize(value: unknown, options: ComparisonOptions = {}): unknown {
   if (Array.isArray(value)) return value.map((item) => normalize(item, options));
   if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      out[k] = isVolatileKey(k, options) ? "<VOL>" : normalize(v, options);
-    }
-    return out;
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [
+      k, isVolatileKey(k, options) ? "<VOL>" : normalize(v, options),
+    ]));
   }
   return value;
 }
@@ -51,9 +55,7 @@ export function maskVariantTokens(value: unknown): unknown {
   if (typeof value === "string") return maskStr(value);
   if (Array.isArray(value)) return value.map(maskVariantTokens);
   if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[maskStr(k)] = maskVariantTokens(v);
-    return out;
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [maskStr(k), maskVariantTokens(v)]));
   }
   return value;
 }
@@ -111,7 +113,7 @@ export function upstreamErrorPayload(mcpaqlPayload: unknown): unknown {
 export function classify(
   officialOk: boolean, mcpaqlOk: boolean,
   officialPayload: unknown, mcpaqlPayload: unknown,
-  options: NormalizeOptions = {},
+  options: ComparisonOptions = {},
   callErrors: { official?: string; mcpaql?: string } = {},
 ): { cls: ParityClass; detail?: string } {
   const safe = (x: unknown) => (JSON.stringify(canonicalize(x)) ?? "<undefined>").slice(0, 200);

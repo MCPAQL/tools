@@ -155,6 +155,21 @@ test("runParitySuite distinguishes missing HTTP tokenEnv from an unset variable"
   await assert.rejects(runParitySuite({ ...suite, tokenEnv }, options), /Token env var "PARITY_TEST_UNSET_TOKEN" not set/);
 });
 
+test("runParitySuite rejects invalid volatileKeys before starting a suite", async () => {
+  for (const invalid of ["summary", null, [42], [""], ["  "], ["summary", "__proto__"], ["constructor"], ["prototype"]]) {
+    await assert.rejects(runParitySuite({
+      name: "invalid-keys",
+      upstreamStdio: { command: "unused" },
+      operations: [{
+        name: "search", category: "PURE_READ", args: () => ({}),
+        volatileKeys: invalid as string[], // JavaScript suite modules can bypass the type.
+      }],
+      async setupFixtures() { assert.fail("invalid configuration reached fixture setup"); },
+      async teardownFixtures() {},
+    }, { adapterServerJs: "unused", reportPath: "unused" }), /search.*volatileKeys/);
+  }
+});
+
 test("runParitySuite tears down fixtures when transport creation fails", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "parity-teardown-"));
   const dist = path.join(root, "dist");
@@ -502,6 +517,66 @@ test("runOperation reports each timed-out arm for reads and writes", async () =>
   }
 });
 
+function comparisonClients(officialPayload: Record<string, unknown>, data: Record<string, unknown>) {
+  const official = new SdkClient({ name: "official", version: "0" });
+  const mcpaql = new SdkClient({ name: "mcpaql", version: "0" });
+  official.callTool = async () => ({ content: [], structuredContent: officialPayload });
+  mcpaql.callTool = async () => ({ content: [{ type: "text", text: JSON.stringify({ success: true, data }) }] });
+  return { official, mcpaql };
+}
+
+test("runOperation masks literal keys recursively only for the declaring operation", async () => {
+  const payload = (n: number) => ({
+    pid: n,
+    summary: `overview ${n}`,
+    results: [{ summary: `answer ${n}`, nested: [{ "score.*": n, scoreTotal: 5 }] }],
+  });
+  const data = payload(2);
+  const { official, mcpaql } = comparisonClients(payload(1), data);
+  const suiteOptions = { extraVolatileKeyPatterns: [/^pid$/] };
+  const run = (name: string, volatileKeys?: string[]) => runOperation(
+    { name, category: "PURE_READ", args: () => ({}), volatileKeys },
+    "read", {}, official, mcpaql, {}, undefined, {}, 1000, suiteOptions,
+  );
+
+  const keys = ["summary", "score.*"];
+  assert.equal((await run("search_knowledge_base", keys)).cls, "STRUCTURAL_PARITY");
+  assert.equal((await run("get_document")).cls, "DIVERGENT");
+  assert.equal((await run("list_documents", [])).cls, "DIVERGENT");
+  const sibling = await run("get_document", ["Summary", "score.*"]);
+  assert.equal(sibling.cls, "DIVERGENT");
+  assert.match(sibling.detail ?? "", /results\[0\]\.summary/);
+
+  data.results[0].nested[0].scoreTotal = 10;
+  const changed = await run("search_knowledge_base", keys);
+  assert.equal(changed.cls, "DIVERGENT");
+  assert.equal(changed.detail, "results[0].nested[0].scoreTotal: 5 vs 10");
+});
+
+test("runOperation still reports a missing volatile field", async () => {
+  const { official, mcpaql } = comparisonClients({ summary: "generated" }, {});
+  const result = await runOperation(
+    { name: "search", category: "PURE_READ", args: () => ({}), volatileKeys: ["summary"] },
+    "read", {}, official, mcpaql, {}, undefined, {}, 1000,
+  );
+  assert.equal(result.cls, "DIVERGENT");
+  assert.match(result.detail ?? "", /only-official: summary/);
+});
+
+test("runOperation combines operation, suite and write masks for paired writes and Copilot", async () => {
+  const { official, mcpaql } = comparisonClients(
+    { number: 1, pid: 2, summary: "one" },
+    { number: 2, pid: 3, summary: "two" },
+  );
+  for (const category of ["PAIRED_WRITE", "COPILOT"] as const) {
+    const result = await runOperation(
+      { name: "create", category, args: () => ({}), volatileKeys: ["summary"] },
+      "create", {}, official, mcpaql, {}, undefined, {}, 1000, { extraVolatileKeyPatterns: [/^pid$/] },
+    );
+    assert.equal(result.cls, "STRUCTURAL_PARITY", result.detail);
+  }
+});
+
 test("runOperation distinguishes null verify args from missing verify and leaves timing to the runner", async () => {
   const official = {
     async callTool() {
@@ -822,6 +897,25 @@ test("normalize treats server timing and modification-time fields as volatile", 
     normalize({ results: [], duration_ms: 234, search_duration_ms: 12, modified_at: "2026-10-13T19:47:11.37Z" }),
     normalize({ results: [], duration_ms: 267, search_duration_ms: 40, modified_at: "2026-10-13T19:47:11.48Z" }),
   );
+});
+
+test("classify masks only known call timings and reports semantic duration differences", () => {
+  for (const key of ["duration_ms", "search_duration_ms", "execution_duration_ms", "request_duration_ms", "elapsed_ms", "DURATION_MS"]) {
+    assert.equal(classify(true, true, { [key]: 10 }, { [key]: 20 }).cls, "STRUCTURAL_PARITY", key);
+  }
+  for (const key of ["media_duration_ms", "task_duration_ms", "video_duration_ms", "custom_duration_ms", "task_elapsed_ms"]) {
+    const result = classify(true, true, { items: [{ [key]: 10 }] }, { items: [{ [key]: 20 }] });
+    assert.equal(result.cls, "DIVERGENT", key);
+    assert.equal(result.detail, `items[0].${key}: 10 vs 20`);
+  }
+});
+
+test("normalization preserves prototype-shaped payload keys as data", () => {
+  const a = JSON.parse('{"__proto__":{"value":1}}');
+  const b = JSON.parse('{"__proto__":{"value":2}}');
+  assert.deepEqual(normalize(a), a);
+  assert.deepEqual(maskVariantTokens(a), a);
+  assert.equal(classify(true, true, a, b).cls, "DIVERGENT");
 });
 
 const STDIO_FIXTURE = path.join(path.dirname(new URL(import.meta.url).pathname), "fixtures", "parity-stdio-servers.mjs");

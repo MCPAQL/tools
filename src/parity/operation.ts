@@ -12,6 +12,21 @@ import type { CallTimeouts, Endpoint, OpResult, OperationSpec, VerifyCallResult,
 
 type UntimedOpResult = Omit<OpResult, "ms">;
 
+export function validateVolatileKeys<F>({ name, volatileKeys }: OperationSpec<F>): void {
+  if (volatileKeys === undefined) return;
+  if (!Array.isArray(volatileKeys)) {
+    throw new TypeError(`Operation "${name}": volatileKeys must be an array of strings.`);
+  }
+  for (const [index, key] of volatileKeys.entries()) {
+    if (typeof key !== "string" || !key.trim()) {
+      throw new TypeError(`Operation "${name}": volatileKeys[${index}] must be a non-empty string.`);
+    }
+    if (key === "__proto__" || key === "constructor" || key === "prototype") {
+      throw new TypeError(`Operation "${name}": volatileKeys[${index}] cannot be "${key}".`);
+    }
+  }
+}
+
 export function applyParamMappings(
   obj: Record<string, unknown>,
   mappings: Record<string, string> | undefined,
@@ -53,6 +68,11 @@ export async function runOperation<F>(
   const cat = spec.category;
   if (cat === "SKIP") return { name: spec.name, endpoint, category: cat, cls: "SKIPPED" };
 
+  validateVolatileKeys(spec);
+  const comparisonOptions = {
+    ...normalizeOptions,
+    volatileKeys: spec.volatileKeys && new Set(spec.volatileKeys),
+  };
   const upstreamToolName = resolveUpstreamToolName(spec.name, upstreamToolNames);
 
   if (cat === "PURE_READ" || cat === "PUBLIC_READ" || cat === "TEST_REPO_READ" || cat === "ORG_READ") {
@@ -65,7 +85,7 @@ export async function runOperation<F>(
     ]);
     const offP = extractOfficialPayload(off.raw);
     const mcpP = extractMcpaqlPayload(mcp.envelope);
-    const { cls, detail } = classify(off.ok, mcp.ok, offP, mcpP, normalizeOptions, { official: off.error, mcpaql: mcp.error });
+    const { cls, detail } = classify(off.ok, mcp.ok, offP, mcpP, comparisonOptions, { official: off.error, mcpaql: mcp.error });
     return { name: spec.name, endpoint, category: cat, cls, detail, officialOk: off.ok, mcpaqlOk: mcp.ok };
   }
 
@@ -79,6 +99,7 @@ export async function runOperation<F>(
     const mcpP = extractMcpaqlPayload(mcp.envelope);
     const offM = maskVariantTokens(offP), mcpM = maskVariantTokens(mcpP);
     const { cls, detail } = classify(off.ok, mcp.ok, offM, mcpM, {
+      ...comparisonOptions,
       extraVolatileKeyPatterns: [
         ...(WRITE_VARIANT_NORMALIZE_OPTIONS.extraVolatileKeyPatterns ?? []),
         ...(normalizeOptions.extraVolatileKeyPatterns ?? []),

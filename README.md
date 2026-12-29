@@ -74,3 +74,28 @@ to routing. A multi-endpoint adapter with no suitable READ fails the check.
 
 For a single CRUDE endpoint the check has `status: "na"` and `passed: null`.
 The summary counts it separately and only failures affect the overall result.
+
+## Parity
+
+In a parity suite's `operations` array, set `volatileKeys` on the operation that
+returns a different value on each call. For example, a search may generate a
+fresh summary for each result.
+
+```ts
+const search: OperationSpec<unknown> = {
+  name: "search_knowledge_base",
+  category: "PURE_READ",
+  args: () => ({ query: "release notes" }),
+  volatileKeys: ["summary"],
+};
+```
+
+The runner masks values for those exact, case-sensitive field names at any depth,
+including inside arrays. Missing fields still count as differences. Other operations
+continue to compare `summary`. Names are literal strings and must contain at least
+one non-whitespace character. The runner rejects `__proto__`, `constructor` and
+`prototype`.
+
+By default the runner masks `duration_ms`, `search_duration_ms`, `execution_duration_ms`,
+`request_duration_ms` and `elapsed_ms` as call timings. It compares other durations,
+including `media_duration_ms` and `task_duration_ms`.

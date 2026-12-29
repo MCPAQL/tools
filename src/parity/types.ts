@@ -56,6 +56,8 @@ export interface OperationSpec<F> {
   category: Category;
   /** Build arguments for the given variant; return null to skip this variant. */
   args: ArgBuilder<F>;
+  /** Exact, case-sensitive keys whose values may vary at any depth in this operation's payloads. */
+  volatileKeys?: string[];
   /** For ONESHOT_WRITE: an op to call afterward to verify the mutation took effect. */
   verify?: VerifySpec<F>;
   /** Human-readable note explaining a SKIP or unusual semantic. */
