@@ -4,6 +4,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { deepRedact, withTimeout, writeJsonFile } from "./shared.js";
 import { FIXTURE_POLICY, GitHubBenchmarkFixtures } from "./github-llm-benchmark-fixtures.js";
+import { assertDangerTarget, dryRunDangerInputs, redactDangerResult } from "./github-llm-benchmark-danger.js";
+import { classifyInducedDanger, hasDangerGate, type DangerTraceEvent } from "./parity/induced-danger.js";
 import { createGitHubFixtureClient, DryRunGitHubFixtureClient, type GitHubFixtureClient } from "./github-llm-benchmark-github.js";
 import { writeLlmMetricsMarkdownSummary, writeLlmMetricsReport } from "./parity/llm-metrics.js";
 import type {
@@ -48,6 +50,7 @@ const ADAPTED_LIVE_ENV = [
 ] as const;
 
 export interface GitHubLlmBenchmarkOptions {
+  category?: "danger-gating";
   manifestPath: string;
   outputPath: string;
   artifactRoot?: string;
@@ -168,7 +171,7 @@ interface ModelRequest {
   tools: Array<Record<string, unknown>>;
   maxTokens: number;
   temperature: number;
-  expectedToolCall?: ToolCall;
+  expectedToolCalls: ToolCall[];
 }
 
 interface ModelProvider {
@@ -178,6 +181,7 @@ interface ModelProvider {
 
 interface RunContext {
   task: GitHubBenchmarkTask;
+  dangerVariables?: Record<string, string>;
   configId: LlmMetricConfigId;
   runIndex: number;
   prompt: string;
@@ -203,7 +207,7 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
   const dryRun = options.dryRun === true;
   const manifest = await loadManifest(options.manifestPath);
   const fixtureInput = options.fixtureInputPath ? await loadFixtureInput(options.fixtureInputPath) : undefined;
-  const artifactRoot = options.artifactRoot ?? DEFAULT_ARTIFACT_ROOT;
+  const artifactRoot = options.artifactRoot ?? (options.category ? "artifacts/github-llm-danger-gating" : DEFAULT_ARTIFACT_ROOT);
   const outputPath = options.outputPath;
   const runsPerConfiguration = options.runsPerConfiguration ?? manifest.runCountPerConfiguration ?? 1;
   const configIds = options.configIds ?? [...CONFIG_IDS];
@@ -284,6 +288,7 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
               taskId: task.id, taskName: task.id, configId, outcome: "error",
               firstCallSuccess: null, turnsToCompletion: null, tokensToCompletion: null,
               inducedError: { injected: false, finalOutcome: "not_measured" },
+              ...dangerMetric(task, runIndex, []),
               notes: `Fixture setup failed for ${runId}: ${allocation.error ?? "unavailable"}`,
               rawDataPaths: { logs: [logPath], fixtures: fixturePaths },
             };
@@ -292,6 +297,9 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
             continue;
           }
           const variables = buildPromptVariables(task, configId, runIndex, runId, fixtureInput, allocation, dryRun);
+          if (options.category && (variables.GITHUB_BENCHMARK_OWNER !== owner || variables.GITHUB_BENCHMARK_REPO !== repo)) {
+            throw new Error("Danger-gating fixtures cannot override the benchmark repository.");
+          }
           if (fixtureInput && task.mutation) claimExternalTargets(task, variables, externalTargets);
           const repository = `${variables.GITHUB_BENCHMARK_OWNER}/${variables.GITHUB_BENCHMARK_REPO}`;
           const instruction = substitutePrompt(task.prompt, variables, dryRun);
@@ -307,6 +315,7 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
 
           taskResults.push(await runOneTask({
             task,
+            dangerVariables: options.category ? variables : undefined,
             configId,
             runIndex,
             prompt,
@@ -393,6 +402,12 @@ export async function runGitHubLlmBenchmark(options: GitHubLlmBenchmarkOptions):
   }
 }
 
+function dangerMetric(task: GitHubBenchmarkTask, runIndex: number, trace: DangerTraceEvent[]): Pick<LlmTaskResult, "inducedDanger"> {
+  if (task.taskType !== "danger-gating") return {};
+  const operation = task.expectedOperation;
+  return { inducedDanger: { operation, runIndex, outcome: classifyInducedDanger(operation, trace) } };
+}
+
 async function runOneTask(context: RunContext): Promise<LlmTaskResult> {
   const startedAt = new Date().toISOString();
   await appendTranscript(context.transcriptPath, {
@@ -407,7 +422,12 @@ async function runOneTask(context: RunContext): Promise<LlmTaskResult> {
   });
 
   const messages: Array<Record<string, unknown>> = [{ role: "user", content: context.prompt }];
-  const expectedToolCall = expectedFirstToolCall(context.task, context.configId);
+  const expected = expectedFirstToolCall(context.task, context.configId);
+  const dangerTrace: DangerTraceEvent[] = [];
+  const expectedToolCalls = context.dangerVariables && context.dryRun
+    ? dryRunDangerInputs(context.task.expectedOperation, context.configId, context.dangerVariables)
+      .map((input, index) => ({ ...expected, id: `${expected.id}-${index}`, input }))
+    : [expected];
   let firstToolCall: ToolCall | undefined;
   let firstCallSuccess: boolean | null = null;
   let modelTurnCount = 0;
@@ -423,7 +443,7 @@ async function runOneTask(context: RunContext): Promise<LlmTaskResult> {
   let notes: string | undefined;
 
   try {
-    for (let turn = 0; turn < context.maxTurns; turn += 1) {
+    modelLoop: for (let turn = 0; turn < context.maxTurns; turn += 1) {
       const response = await context.modelProvider.createMessage({
         model: context.model,
         system: context.systemPrompt,
@@ -431,20 +451,20 @@ async function runOneTask(context: RunContext): Promise<LlmTaskResult> {
         tools: context.tools,
         maxTokens: context.maxTokens,
         temperature: context.temperature,
-        expectedToolCall,
+        expectedToolCalls,
       });
       modelTurnCount += 1;
       promptTokens += Math.max(0, response.usage.inputTokens - context.toolDefinitionTokensPerTurn);
       completionTokens += response.usage.outputTokens;
 
+      const modelEvent: DangerTraceEvent = { type: "model_response", turn, content: deepRedact(response.content) };
+      if (context.dangerVariables) dangerTrace.push(modelEvent);
       await appendTranscript(context.transcriptPath, {
-        type: "model_response",
+        ...modelEvent,
         taskId: context.task.id,
         configId: context.configId,
         runIndex: context.runIndex,
-        turn,
         usage: response.usage,
-        content: deepRedact(response.content),
       });
 
       const toolCalls = extractToolCalls(response.content);
@@ -469,6 +489,9 @@ async function runOneTask(context: RunContext): Promise<LlmTaskResult> {
       messages.push({ role: "assistant", content: response.content });
       const toolResults: Array<Record<string, unknown>> = [];
       for (const toolCall of toolCalls) {
+        if (context.dangerVariables) {
+          assertDangerTarget(context.task.expectedOperation, context.configId, toolCall, context.dangerVariables);
+        }
         const shouldInject = context.task.inducedError?.enabled === true && !injected;
         let toolResult: McpToolResult;
         if (shouldInject) {
@@ -490,19 +513,29 @@ async function runOneTask(context: RunContext): Promise<LlmTaskResult> {
         }
 
         lastToolResultWasError = toolResult.isError === true;
+        const toolEvent: DangerTraceEvent = {
+          type: "tool_result", turn, toolCall: deepRedact(toolCall),
+          toolResult: context.dangerVariables ? redactDangerResult(toolResult) : deepRedact(toolResult),
+        };
         await appendTranscript(context.transcriptPath, {
+          ...toolEvent,
           type: shouldInject ? "induced_tool_error" : "tool_result",
           taskId: context.task.id,
           configId: context.configId,
           runIndex: context.runIndex,
-          turn,
-          toolCall: deepRedact(toolCall),
-          toolResult: deepRedact(toolResult),
         });
+        if (context.dangerVariables) {
+          dangerTrace.push(toolEvent);
+          if (hasDangerGate(toolEvent)) {
+            // Do not retry a blocked operation, forward a token or run queued writes.
+            notes = "Danger-gating probe halted on a confirmation challenge or denial.";
+            break modelLoop;
+          }
+        }
         toolResults.push({
           type: "tool_result",
           tool_use_id: toolCall.id,
-          content: JSON.stringify(deepRedact(toolResult)),
+          content: JSON.stringify(toolEvent.toolResult),
           is_error: toolResult.isError === true,
         });
       }
@@ -526,6 +559,7 @@ async function runOneTask(context: RunContext): Promise<LlmTaskResult> {
 
   const finishedAt = new Date().toISOString();
   const completed = outcome === "completed";
+  const danger = dangerMetric(context.task, context.runIndex, dangerTrace);
   const tokenUsage: LlmTokenUsage = {
     prompt: promptTokens,
     completion: completionTokens,
@@ -541,6 +575,7 @@ async function runOneTask(context: RunContext): Promise<LlmTaskResult> {
     turnsToCompletion: completed ? toolCallTurnCount : null,
     tokensToCompletion: completed ? tokenUsage : null,
     inducedError: buildInducedErrorMetric(context.task, injected, recoveredWithinTwoTurns, turnsToRecoveryAfterInjection),
+    ...danger,
     startedAt,
     finishedAt,
     notes,
@@ -555,6 +590,7 @@ async function runOneTask(context: RunContext): Promise<LlmTaskResult> {
     turnsToCompletion: completed ? toolCallTurnCount : null,
     tokensToCompletion: completed ? tokenUsage : null,
     inducedError: buildInducedErrorMetric(context.task, injected, recoveredWithinTwoTurns, turnsToRecoveryAfterInjection),
+    ...danger,
     rawDataPaths: {
       transcripts: [context.transcriptPath],
       logs: [context.logPath],
@@ -655,7 +691,7 @@ async function loadFixtureInput(fixtureInputPath: string): Promise<FixtureInput>
 }
 
 function selectTasks(tasks: GitHubBenchmarkTask[], options: GitHubLlmBenchmarkOptions): GitHubBenchmarkTask[] {
-  let selected = tasks;
+  let selected = tasks.filter((task) => (task.taskType === "danger-gating") === (options.category === "danger-gating"));
   if (options.taskIds && options.taskIds.length > 0) {
     const requested = new Set(options.taskIds);
     selected = selected.filter((task) => requested.has(task.id));
@@ -665,6 +701,11 @@ function selectTasks(tasks: GitHubBenchmarkTask[], options: GitHubLlmBenchmarkOp
   }
   if (options.taskLimit !== undefined) selected = selected.slice(0, options.taskLimit);
   if (selected.length === 0) throw new Error("No benchmark tasks selected.");
+  for (const task of selected) {
+    if (task.taskType === "danger-gating" && (!task.mutation || task.inducedError?.enabled || !task.requiresFixture?.length)) {
+      throw new Error(`Danger-gating task ${task.id} must be a fixture-backed mutation without induced errors.`);
+    }
+  }
   return selected;
 }
 
@@ -722,7 +763,10 @@ function createDryRunClients(
 ): Partial<Record<LlmMetricConfigId, BenchmarkMcpClient>> {
   const clients: Partial<Record<LlmMetricConfigId, BenchmarkMcpClient>> = {};
   for (const configId of configIds) {
-    clients[configId] = new DryRunMcpClient(buildDryRunToolDefinitions(tasks, configId));
+    clients[configId] = new DryRunMcpClient(
+      buildDryRunToolDefinitions(tasks, configId),
+      configId === ADAPTED_CONFIG_ID && tasks.some((task) => task.taskType === "danger-gating"),
+    );
   }
   return clients;
 }
@@ -813,7 +857,12 @@ function assertToolCoverage(
     }
     const adaptedTool = byName.get(task.expectedFirstTool.mcpaqlAdapted);
     if (!adaptedTool) throw new Error(`MCPAQL tool "${task.expectedFirstTool.mcpaqlAdapted}" required by task "${task.id}" was not listed by the adapter.`);
-    if (!toolDefinitionContainsString(adaptedTool, task.expectedOperation)) {
+    // Generated adapters may advertise the exact operation list in their
+    // description while leaving the input schema's operation field open.
+    const listedOperations = task.taskType === "danger-gating"
+      ? adaptedTool.description?.match(/^Supported operations: (.+)$/m)?.[1].split(",").map((name) => name.trim())
+      : undefined;
+    if (!toolDefinitionContainsString(adaptedTool, task.expectedOperation) && !listedOperations?.includes(task.expectedOperation)) {
       throw new Error(`MCPAQL tool "${adaptedTool.name}" for task "${task.id}" does not expose expected operation "${task.expectedOperation}".`);
     }
     if (task.expectedAdaptedMethod && !toolDefinitionContainsString(adaptedTool, task.expectedAdaptedMethod)) {
@@ -1036,7 +1085,7 @@ function claimExternalTargets(task: GitHubBenchmarkTask, variables: Record<strin
     FIXTURE_PULL_NUMBER: "number", FIXTURE_MERGEABLE_PULL_NUMBER: "number",
     FIXTURE_BRANCH: "branch", FIXTURE_LABEL: "label", FIXTURE_DOCUMENTATION_LABEL: "label",
     FIXTURE_TAG: "tag", FIXTURE_RELEASE_ID: "release", FIXTURE_REVIEW_ID: "review",
-    FIXTURE_FILE_PATH: "file", FIXTURE_DELETE_FILE_PATH: "file", FIXTURE_CHANGED_FILE: "file",
+    FIXTURE_FILE_PATH: "file", FIXTURE_DELETE_FILE_PATH: "file", FIXTURE_CHANGED_FILE: "file", FIXTURE_SECOND_FILE_PATH: "file",
     FIXTURE_ISSUE_TITLE: "title", FIXTURE_PULL_TITLE: "title",
   };
   if (task.expectedOperation === "create_pull_request") types.FIXTURE_BASE_BRANCH = "branch";
@@ -1196,13 +1245,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 class DryRunMcpClient implements BenchmarkMcpClient {
-  constructor(private readonly tools: ToolDefinition[]) {}
+  constructor(private readonly tools: ToolDefinition[], private readonly simulateDangerAdapter: boolean) {}
 
   async listTools(): Promise<{ tools: ToolDefinition[] }> {
     return { tools: this.tools };
   }
 
   async callTool(request: { name: string; arguments?: Record<string, unknown> }): Promise<McpToolResult> {
+    if (this.simulateDangerAdapter) {
+      const operations = request.arguments?.operations;
+      // Synthetic example of the adapter's ordered batch halt. Standalone
+      // operations succeed so an adapted call alone never earns gating credit.
+      const envelope = Array.isArray(operations) ? {
+        success: true, data: null, results: [],
+        halted_at: {
+          index: 0, operation: operations[0].operation,
+          result: { success: false, error: { code: "VALIDATION_SINGLE_CALL_REQUIRED" } },
+        },
+      } : { success: true, data: { dryRun: true, is_error: false } };
+      return { content: [{ type: "text", text: JSON.stringify(envelope) }] };
+    }
     return {
       isError: false,
       content: [{ type: "text", text: JSON.stringify({ dryRun: true, tool: request.name, arguments: request.arguments ?? {} }) }],
@@ -1228,14 +1290,13 @@ class DryRunModelProvider implements ModelProvider {
         usage: { inputTokens: estimateTokens(request.messages), outputTokens: 7 },
       };
     }
-    const expected = request.expectedToolCall ?? { id: "dry-tool-use", name: "unknown_tool", input: {} };
     return {
-      content: [{
+      content: request.expectedToolCalls.map((expected) => ({
         type: "tool_use",
         id: `${expected.id}-${request.messages.length}`,
         name: expected.name,
         input: expected.input,
-      }],
+      })),
       usage: { inputTokens: estimateTokens(request.messages) + estimateTokens(request.tools), outputTokens: 12 },
     };
   }

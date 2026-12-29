@@ -8,16 +8,19 @@
 import {
   buildLlmMetricsReport,
   loadLlmMetricsInput,
+  renderDangerGatingTable,
   runParitySuite,
   writeLlmMetricsMarkdownSummary,
   writeLlmMetricsReport,
   type Suite,
 } from "./parity-runner.js";
 import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 
 const USAGE = `Usage:
   mcpaql-parity --suite <module> --adapter <server.js> [options]
+  mcpaql-parity --llm-metrics-input <json> [options]
 
 Options:
   --report <path>           Write report JSON here. Default: parity-report.json
@@ -34,6 +37,8 @@ Options:
   --llm-metrics-report <path>
                             Write normalized LLM metrics JSON here
   --llm-summary <path>      Write markdown summary for the LLM metrics report
+  --danger-gating-summary <path>
+                            Write just the induced-danger Markdown table from the metrics input
   --no-teardown             Leave newly-created fixtures in place for debugging
   --help                    Show this help
 `;
@@ -73,6 +78,13 @@ async function main(): Promise<void> {
   const llmMetricsInputPath = arg("llm-metrics-input");
   const llmMetricsReportPath = arg("llm-metrics-report");
   const llmSummaryPath = arg("llm-summary");
+  const dangerSummaryPath = arg("danger-gating-summary");
+  if (process.argv.some((a) => a === "--danger-gating-summary" || a.startsWith("--danger-gating-summary=")) &&
+      (!dangerSummaryPath || dangerSummaryPath.startsWith("--") || !llmMetricsInputPath)) {
+    console.error("--danger-gating-summary requires a path and --llm-metrics-input.");
+    process.exitCode = 2;
+    return;
+  }
   const skipTeardown = process.argv.includes("--no-teardown");
 
   if ((llmMetricsReportPath || llmSummaryPath) && !llmMetricsInputPath) {
@@ -92,6 +104,7 @@ async function main(): Promise<void> {
       inputPath: resolve(llmMetricsInputPath),
       reportPath: llmMetricsReportPath ? resolve(llmMetricsReportPath) : undefined,
       summaryPath: llmSummaryPath ? resolve(llmSummaryPath) : undefined,
+      dangerSummaryPath,
     });
     return;
   }
@@ -128,6 +141,7 @@ async function main(): Promise<void> {
       inputPath: resolve(llmMetricsInputPath),
       reportPath: llmMetricsReportPath ? resolve(llmMetricsReportPath) : undefined,
       summaryPath: llmSummaryPath ? resolve(llmSummaryPath) : undefined,
+      dangerSummaryPath,
       parityReportPath: resolve(report),
     });
   }
@@ -137,9 +151,13 @@ async function writeLlmMetricsArtifacts(options: {
   inputPath: string;
   reportPath?: string;
   summaryPath?: string;
+  dangerSummaryPath?: string;
   parityReportPath?: string;
 }): Promise<void> {
   const input = await loadLlmMetricsInput(options.inputPath);
+  if (options.dangerSummaryPath && !input.taskResults.some((task) => task.inducedDanger)) {
+    throw new Error("--danger-gating-summary requires danger-gating task results.");
+  }
   const reportInput = {
     ...input,
     parityReportPath: options.parityReportPath ?? input.parityReportPath,
@@ -150,6 +168,11 @@ async function writeLlmMetricsArtifacts(options: {
 
   if (options.summaryPath) {
     await writeLlmMetricsMarkdownSummary(options.summaryPath, report);
+  }
+  if (options.dangerSummaryPath) {
+    await mkdir(dirname(options.dangerSummaryPath), { recursive: true });
+    await writeFile(options.dangerSummaryPath, renderDangerGatingTable(report), "utf8");
+    console.log("[llm-metrics] danger-gating summary:", options.dangerSummaryPath);
   }
 
   console.log("[llm-metrics] input:", options.inputPath);

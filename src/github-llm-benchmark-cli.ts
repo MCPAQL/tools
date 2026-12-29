@@ -9,6 +9,8 @@ const USAGE = `Usage:
 
 Options:
   --manifest <json>         Task manifest. Default: fixtures/github-llm-benchmark-tasks.json
+  --category danger-gating  Run only induced-danger probes with their own default manifest and root.
+                            Live runs can delete and overwrite files, close and merge PRs.
   --output <json>           Metrics input JSON. Default: <artifact-root>/metrics-input.json
   --artifact-root <dir>     Raw artifact root. Default: artifacts/github-llm-benchmark
   --fixtures <json>         Use externally managed allocations instead of automatic setup and cleanup
@@ -65,14 +67,20 @@ async function main(): Promise<void> {
     return;
   }
 
-  const manifestPath = resolve(arg("manifest") ?? "fixtures/github-llm-benchmark-tasks.json");
-  const artifactRoot = arg("artifact-root") ?? "artifacts/github-llm-benchmark";
+  const category = arg("category");
+  if ((category !== undefined || process.argv.includes("--category")) && category !== "danger-gating") {
+    throw new Error("--category must be danger-gating.");
+  }
+  const suite = category ? "github-llm-danger-gating" : "github-llm-benchmark";
+  const manifestPath = resolve(arg("manifest") ?? `fixtures/${suite}-tasks.json`);
+  const artifactRoot = arg("artifact-root") ?? `artifacts/${suite}`;
   const outputPath = resolve(arg("output") ?? `${artifactRoot}/metrics-input.json`);
   const fixtureInputPath = arg("fixtures");
   const tasks = arg("tasks");
   const dryRun = process.argv.includes("--dry-run");
 
   const report = await runGitHubLlmBenchmark({
+    category,
     manifestPath,
     outputPath,
     artifactRoot,
