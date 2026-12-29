@@ -41,13 +41,17 @@ from a lockfile.
 }
 ```
 
-Discovery spawns the executable directly with no shell. For `npx`, specify an exact
-version, for example `["-y", "@example/server@1.2.3"]`. The child receives the MCP
-SDK's minimal environment plus variables named in `env_passthrough` and string values
-from `env`. An exact `${env:VAR}` reference must resolve at launch time. HTTP auth
-commands and headers are unused for stdio.
+Discovery spawns the executable directly with no shell. An explicit path such as
+`/Applications/My Server/bin/server` can contain spaces. Keep arguments in `args`.
+For `npx`, specify an exact version, for example `["-y", "@example/server@1.2.3"]`.
+The child receives the MCP SDK's minimal environment plus variables named in
+`env_passthrough` and string values from `env`. An exact `${env:VAR}` reference must
+resolve at launch time. HTTP auth commands and headers are unused for stdio.
 
-The default 30-second deadline covers initialization and all `tools/list` pages.
+`timeout_ms` sets one deadline for initialization and all `tools/list` pages (default
+30 seconds). To bound memory use, discovery rejects stdio stdout lines over 16 MiB,
+even without a newline, and stops with an error if a live server needs more than
+500 `tools/list` pages.
 Discovery closes stdin after listing, then escalates to SIGTERM and SIGKILL if needed.
 For stdio, `server_url` is optional and defaults to `stdio://<name>` in the bundle.
 Use relative working directories and exact environment references. Discovery replaces

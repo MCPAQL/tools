@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { Transform } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { deserializeMessage, serializeMessage } from "@modelcontextprotocol/sdk/shared/stdio.js";
@@ -12,13 +13,22 @@ import type { StdioTransportConfig } from "./types.js";
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SHELL = /^(?:sh|bash|dash|ash|ksh|zsh|csh|tcsh|fish|cmd|powershell|pwsh)(?:\.exe)?$/i;
+const INLINE_ARGUMENT = / (?:-|\.{0,2}[/\\]|[A-Za-z]:[/\\]|@[\w.-]+\/)/;
 const PINNED_PACKAGE = /^(?:@[\w.-]+\/)?\w[\w.-]*@\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/;
 const SHUTDOWN_GRACE_MS = 500;
+const MAX_STDOUT_LINE_MIB = 16;
+
+function isExecutable(command: string): boolean {
+  if (typeof command !== "string" || !/^[\w./@+:\\ -]+$/.test(command) || command !== command.trim()) return false;
+  // A separator in an inline path or scoped package doesn't make the command an executable path.
+  if (command.includes(" ") && (!/[/\\]/.test(command) || INLINE_ARGUMENT.test(command))) return false;
+  const name = path.win32.basename(command);
+  return !SHELL.test(name) && !/\.(?:cmd|bat)$/i.test(name);
+}
 
 export function validateStdioConfig(config: StdioTransportConfig): void {
   const { command, args = [], cwd, env = {}, env_passthrough = [], timeout_ms } = config;
-  if (typeof command !== "string" || !/^[\w./@+:\\-]+$/.test(command)
-    || SHELL.test(path.win32.basename(command)) || /\.(?:cmd|bat)$/i.test(command)) {
+  if (!isExecutable(command)) {
     throw new Error("stdio 'command' must be a single executable, without shell syntax. Pass arguments in 'args'.");
   }
   if (!Array.isArray(args) || !args.every((arg) => typeof arg === "string" && !arg.includes("\0"))) {
@@ -63,6 +73,22 @@ function childEnvironment(config: StdioTransportConfig): Record<string, string> 
     }
   }
   return env;
+}
+
+// Count raw bytes before readline buffers or decodes even an unterminated message.
+function limitStdoutLines(): Transform {
+  let bytes = 0;
+  return new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      for (const byte of chunk) {
+        if (byte === 0x0a || byte === 0x0d) bytes = 0;
+        else if (++bytes > MAX_STDOUT_LINE_MIB * 1024 * 1024) {
+          return done(new Error(`stdio stdout line exceeds ${MAX_STDOUT_LINE_MIB} MiB.`));
+        }
+      }
+      done(null, chunk);
+    },
+  });
 }
 
 // Own the process handle so even an SDK-initiated close during initialize can be
@@ -123,6 +149,9 @@ export function discoveryStdioTransport(config: StdioTransportConfig): Transport
       await started;
     },
     send(message) {
+      // The SDK timer can win the deadline race. We close stdin on any timeout,
+      // and initialize must never receive a cancellation notification.
+      if ("method" in message && message.method === "notifications/cancelled") return Promise.resolve();
       return new Promise((resolve, reject) => {
         child.stdin.write(serializeMessage(message), (error) => error ? reject(error) : resolve());
       });
@@ -131,7 +160,7 @@ export function discoveryStdioTransport(config: StdioTransportConfig): Transport
       return closing ??= shutdown();
     },
   };
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const lines = createInterface({ input: child.stdout.pipe(limitStdoutLines()), crlfDelay: Infinity });
   lines.on("line", (line) => {
     if (closing) return;
     try {
@@ -141,6 +170,7 @@ export function discoveryStdioTransport(config: StdioTransportConfig): Transport
     }
   });
   lines.on("error", (error) => transport.onerror?.(error));
+  child.stdout.on("error", (error) => transport.onerror?.(error));
   child.stdin.on("error", (error) => transport.onerror?.(error));
   child.on("error", (error) => transport.onerror?.(error));
   return transport;

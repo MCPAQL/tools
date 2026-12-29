@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 
+import { validateStdioConfig } from "../src/discovery-stdio.js";
 import { interrogateServer } from "../src/interrogate.js";
 import type { StdioTransportConfig } from "../src/types.js";
 
@@ -60,13 +62,36 @@ test("stdio CLI passes literal arguments, isolates secrets and shuts down with E
   assert.equal(bundle.raw_capture.footprint.tool_count, 2);
 });
 
+test("stdio accepts spaces in explicit executable paths", () => {
+  for (const command of [String.raw`C:\Program Files\nodejs\node.exe`, "/Applications/My Server/bin/server"]) {
+    assert.doesNotThrow(() => validateStdioConfig(config({ command }).transport));
+  }
+});
+
+test("stdio launches the entire path literally, including spaces in the filename", { skip: process.platform === "win32" }, async (t) => {
+  const { dir, launch, events } = await server(t, "normal");
+  const command = path.join(dir, "My Server");
+  await symlink(process.execPath, command);
+  await interrogateServer(config({ ...launch, command }));
+  assert.deepEqual((await events()).messages, [...exchange, "EOF"]);
+  // An appended word is part of the literal filename and can never become an argument.
+  await assert.rejects(interrogateServer(config({ ...launch, command: `${command} server.js` })), { code: "ENOENT" });
+});
+
 test("stdio rejects command strings, shells, floating npx versions and unsafe launch settings before spawn", async () => {
-  for (const command of ["node server.js", "node;true", "node|cat", "node\n", "a&&b", "$SHELL", "/bin/sh", "bash", "cmd.exe"]) {
+  for (const command of [
+    "node server.js", "node ./server.js", String.raw`node C:\server.js`, "npx @vendor/abc@latest",
+    "/usr/bin/node --version", "/bin/bash -c", "node;true", "node|cat",
+    "node\n", "a&&b", "$SHELL", "/bin/sh", "bash", "cmd.exe", "/My Apps/powershell.exe", "/My Apps/pwsh",
+    "/My Apps/run.cmd", "/My Apps/run.BAT", "/My Apps/node ",
+    ...[";", "|", "&", "`", "$", "<", ">", "\n", "\r", "\0"].map((char) => `/My Apps/node${char}arg`),
+  ]) {
     await assert.rejects(interrogateServer(config({ command })), /'command'/);
   }
   for (const spec of ["abc", "abc@latest", "@vendor/abc@^1.0.0", "@vendor/abc@1"]) {
     await assert.rejects(interrogateServer(config({ command: "npx", args: ["-y", spec] })), /pinned/);
   }
+  await assert.rejects(interrogateServer(config({ command: "/My Apps/npx", args: ["abc@latest"] })), /pinned/);
   for (const timeout_ms of [0, -1, 1.5, Infinity, 2 ** 31]) {
     await assert.rejects(interrogateServer(config({ timeout_ms })), /timeout_ms/);
   }
@@ -86,6 +111,7 @@ test("stdio reports launch errors without leaving a pending connection", async (
 
 for (const [mode, error] of [
   ["malformed", /Invalid stdio JSON-RPC/],
+  ["oversized", /stdout line.*16 MiB/],
   ["reject-init", /fixture refused/],
   ["loop", /repeated cursor/],
 ] as const) {
@@ -95,6 +121,37 @@ for (const [mode, error] of [
     assert.deepEqual((await events()).messages, [...(mode === "loop" ? exchange : ["initialize"]), "EOF"]);
   });
 }
+
+test("stdio accepts exactly 16 MiB and resets the byte count for the next line", async (t) => {
+  const { launch, events } = await server(t, "at-limit");
+  await interrogateServer(config(launch));
+  assert.deepEqual((await events()).messages, [...exchange, "EOF"]);
+});
+
+test("stdio accepts 500 tools/list pages and refuses to request page 501", async (t) => {
+  for (const count of [500, 501]) {
+    const { launch, events } = await server(t, "many-pages");
+    const result = interrogateServer(config({ ...launch, args: [...launch.args, String(count)] }));
+    if (count === 500) assert.equal((await result).raw_capture.list_tools_page_count, 500);
+    else await assert.rejects(result, /tools\/list.*500 pages/);
+    const { messages } = await events();
+    assert.equal(messages.filter((method) => method === "tools/list").length, 500);
+    assert.equal(messages.at(-1), "EOF");
+  }
+});
+
+test("initialize and every tools/list request share the configured stdio deadline", async (t) => {
+  const { launch } = await server(t, "normal");
+  const request = t.mock.method(Client.prototype, "request");
+  // Simulate five seconds per RPC while exercising the actual SDK handshake.
+  t.mock.method(performance, "now", () => request.mock.callCount() * 5_000);
+  await interrogateServer(config({ ...launch, timeout_ms: 60_000 }));
+  assert.deepEqual(request.mock.calls.map(({ arguments: [rpc, , options] }) => [rpc.method, options?.timeout]), [
+    ["initialize", 60_000],
+    ["tools/list", 55_000],
+    ["tools/list", 50_000],
+  ]);
+});
 
 test("the stdio deadline includes initialize", async (t) => {
   const { launch, events } = await server(t, "stall-init");

@@ -3,6 +3,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { readFile } from "node:fs/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import { ListToolsResultSchema, PaginatedResultSchema } from "@modelcontextprotocol/sdk/types.js";
 
 import type {
@@ -25,6 +26,8 @@ import {
 } from "./shared.js";
 
 const execFileAsync = promisify(execFile);
+// Distinct cursors can otherwise grow the captured catalog indefinitely.
+const MAX_TOOLS_LIST_PAGES = 500;
 
 export interface RawTool {
   name: string;
@@ -409,17 +412,20 @@ export async function loadConfig(configPath: string): Promise<InterrogationConfi
   return config;
 }
 
-async function listAllTools(client: Client, nextSignal: () => AbortSignal) {
+async function listAllTools(client: Client, nextOptions: () => RequestOptions) {
   const tools: RawTool[] = [];
   const pages: Array<{ cursor: string | null; next_cursor: string | null; tool_count: number }> = [];
   const cursors = new Set<string>();
   let cursor: string | undefined;
 
   for (;;) {
+    if (pages.length >= MAX_TOOLS_LIST_PAGES) {
+      throw new Error(`tools/list exceeded the limit of ${MAX_TOOLS_LIST_PAGES} pages.`);
+    }
     const response = await client.request(
       { method: "tools/list", params: cursor ? { cursor } : undefined },
       PaginatedResultSchema,
-      { signal: nextSignal(), timeout: DEFAULT_TIMEOUT_MS },
+      nextOptions(),
     );
     // Validate with the SDK, but keep the original definitions. listTools()
     // strips vendor fields and compiles output schemas for future tools/call.
@@ -461,19 +467,24 @@ export async function interrogateServer(config: InterrogationConfig, signal?: Ab
     cancel = () => reject(signal?.reason);
     signal?.addEventListener("abort", cancel, { once: true });
   });
+  const timeoutMs = config.transport.type === "stdio" ? config.transport.timeout_ms ?? DEFAULT_TIMEOUT_MS : undefined;
   async function discover() {
+    const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
     // Client.connect performs initialize and notifications/initialized.
-    await client.connect(transport, { signal: active.signal });
+    await client.connect(transport, { signal: active.signal, timeout: timeoutMs });
     return listAllTools(client, () => {
+      // HTTP keeps its per-page timeout. All stdio RPCs share one deadline.
+      const remainingMs = deadline === undefined ? DEFAULT_TIMEOUT_MS : Math.ceil(deadline - performance.now());
+      if (remainingMs <= 0) throw new Error(`stdio interrogation timed out after ${timeoutMs}ms.`);
       active = new AbortController();
-      return active.signal;
+      return { signal: active.signal, timeout: remainingMs };
     });
   }
 
   try {
     const result = Promise.race([discover(), failed]);
-    const capture = config.transport.type === "stdio"
-      ? await withTimeout(result, config.transport.timeout_ms, "stdio interrogation")
+    const capture = timeoutMs !== undefined
+      ? await withTimeout(result, timeoutMs, "stdio interrogation")
       : await result;
     const server = client.getServerVersion();
     return assembleBundle({

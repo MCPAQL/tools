@@ -47,15 +47,28 @@ lines.on("line", (line) => {
     return;
   }
   assert.notEqual(id, undefined);
-  const send = (result) => console.log(JSON.stringify({ jsonrpc, id, result }));
+  const send = (result) => {
+    const line = JSON.stringify({ jsonrpc, id, result });
+    if (mode === "at-limit" && method === "initialize") {
+      return process.stdout.write(line + " ".repeat(16 * 1024 * 1024 - Buffer.byteLength(line)) + "\r\n");
+    }
+    console.log(line);
+  };
   if (method === "initialize") {
     if (mode === "stall-init") return;
     if (mode === "malformed") return console.log("invalid JSON");
+    // One byte over 16 MiB, split over many pipe reads, with no terminating newline.
+    if (mode === "oversized") return process.stdout.write("é".repeat(8 * 1024 * 1024) + "x");
     if (mode === "reject-init") {
       return console.log(JSON.stringify({ jsonrpc, id, error: { code: -32603, message: "fixture refused" } }));
     }
     state = "notifications/initialized";
     return send({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo });
+  }
+  if (mode === "many-pages") {
+    assert.equal(params?.cursor, page === 0 ? undefined : String(page));
+    page++;
+    return send({ tools: [], nextCursor: page < Number(args[0]) ? String(page) : undefined });
   }
   assert.equal(params?.cursor, page === 0 ? undefined : "page2");
   if (page === 1 && mode === "stubborn") return;
