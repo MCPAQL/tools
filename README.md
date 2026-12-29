@@ -52,3 +52,25 @@ and `capture-metadata.json` to the output directory. The bundle retains original
 tool schemas alongside the normalized parameters. When a schema omits `$schema`,
 discovery treats references into `definitions` as Draft-07 and applies modern
 constraint intersection to references into `$defs`.
+
+## Conformance
+
+Run the conformance checks against a stdio adapter with the MCP-AQL spec schemas.
+
+```sh
+npm run conformance -- --command node --args '["dist/server.js"]' \
+  --cwd ./adapter --schema-root ../spec/schemas --report artifacts/conformance-report.json
+```
+
+The CLI prints the JSON report and writes it to `conformance-report.json` in the
+current directory by default. A failed check sets the exit code to 1.
+
+The `endpoint-binding` check makes live calls. It selects a READ operation other
+than `introspect`, preferring one with no required parameters. Every other registered
+CRUDE endpoint must return `success: false` and `VALIDATION_ENDPOINT_MISMATCH` without
+any `data` field. The same request must route through `mcp_aql_read`. The report
+identifies when permissions, missing resources or upstream errors limit the control
+to routing. A multi-endpoint adapter with no suitable READ fails the check.
+
+For a single CRUDE endpoint the check has `status: "na"` and `passed: null`.
+The summary counts it separately and only failures affect the overall result.
