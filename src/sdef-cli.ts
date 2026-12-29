@@ -2,8 +2,8 @@
  * CLI for interrogating macOS applications via their .sdef scripting dictionaries.
  *
  * Usage:
- *   npx tsx src/sdef-cli.ts --sdef /path/to/App.sdef [--app <name>] --out <directory>
- *   npx tsx src/sdef-cli.ts --app Mail --out <directory>
+ *   npx tsx src/sdef-cli.ts --sdef /path/to/App.sdef [--app <name>] --out <directory> [--generate-templates]
+ *   npx tsx src/sdef-cli.ts --app Mail --out <directory> [--generate-templates]
  *
  * --app overrides the application name and locates the dictionary when --sdef is omitted.
  *
@@ -15,6 +15,7 @@ import path from "node:path";
 
 import { parseSdefFile, sdefToOperations } from "./sdef-parser.js";
 import { parseArgs, writeJsonFile } from "./shared.js";
+import { generateTemplates } from "./template-generator.js";
 import type { DiscoveryBundle } from "./types.js";
 
 async function findSdefPath(appName: string): Promise<string> {
@@ -48,15 +49,16 @@ async function findSdefPath(appName: string): Promise<string> {
 }
 
 async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const args = parseArgs(argv.filter((token) => token !== "--generate-templates"));
   const outDir = args.out;
   let resolvedPath = args.sdef;
   const appName = args.app?.trim();
 
   if (!outDir) {
     throw new Error(
-      "Usage: mcpaql-sdef-interrogate --sdef <path.sdef> [--app <AppName>] --out <directory>\n" +
-      "       mcpaql-sdef-interrogate --app <AppName> --out <directory>",
+      "Usage: mcpaql-sdef-interrogate --sdef <path.sdef> [--app <AppName>] --out <directory> [--generate-templates]\n" +
+      "       mcpaql-sdef-interrogate --app <AppName> --out <directory> [--generate-templates]",
     );
   }
 
@@ -69,6 +71,7 @@ async function main(): Promise<void> {
 
   const sdef = await parseSdefFile(resolvedPath, appName);
   const { operations, warnings } = sdefToOperations(sdef);
+  const templates = argv.includes("--generate-templates") ? generateTemplates(sdef) : undefined;
 
   const bundle: DiscoveryBundle = {
     schema_version: "1.0.0-draft",
@@ -106,6 +109,7 @@ async function main(): Promise<void> {
 
   // Persist bundle
   await writeJsonFile(path.join(outDir, "discovery-bundle.json"), bundle);
+  if (templates) await writeJsonFile(path.join(outDir, "templates.json"), templates);
   await writeJsonFile(path.join(outDir, "warnings.json"), warnings);
   await writeJsonFile(path.join(outDir, "sdef-parsed.json"), sdef);
   await writeJsonFile(path.join(outDir, "capture-metadata.json"), {
