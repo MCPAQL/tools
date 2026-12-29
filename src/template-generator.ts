@@ -29,6 +29,7 @@ export interface TemplateOverride {
   params: Record<string, TemplateParamDef>;
   endpoint: "READ" | "UPDATE";
   description: string;
+  performance?: Record<string, unknown>;
 }
 
 export interface TemplateOverridesDocument {

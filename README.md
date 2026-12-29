@@ -130,6 +130,52 @@ and excluded operations. Curation filters an adapter's existing operations.
 Implement the proposed composites and aliases before applying that list.
 The designer leaves discovery and generated templates unchanged.
 
+### Profile native templates on macOS
+
+Review the scripts first. **Profiling runs live JavaScript for Automation** with
+`/usr/bin/osascript`. It can launch the application, request Automation access
+and change data. A warm-up also executes the script. Use trusted templates and
+disposable data, especially for `UPDATE` operations or `--all`.
+
+```sh
+npm run profile-template -- --template capture/templates.json \
+  --operation list_mailbox_messages --app Mail \
+  --param account_index=0 --param mailbox_index=2 \
+  --scales 1,5,10,50,100 --out profile.json \
+  --write-metadata capture/profiled-templates.json
+
+mcpaql-profile-template --template reviewed-listings.json --all \
+  --account Work --mailbox Inbox --timeout 60000 --no-warmup
+```
+
+Choose either `--operation <name>` or `--all`. The profiler checks every selected
+template before execution, then runs them serially with the same supplied
+parameters. Repeat `--param key=value` for distinct keys. Values use the declared
+types and defaults. `--account` and `--mailbox` supply names for `account` and
+`mailbox` (also `account_name` and `mailbox_name`). Generated Mail templates
+need the zero-based indices shown above. `--app` labels the report. The script's
+`Application(...)` call determines which app runs.
+
+By default one warm-up at the first scale precedes measurements at limits
+1, 5, 10, 50 and 100. `--scales` takes increasing positive integers. Scripts
+without `{{limit}}` get one measured run at scale 1. Each invocation gets
+30 seconds below 100 and 60 seconds from 100 up. `--timeout` sets a uniform
+deadline in milliseconds. The module also accepts `timeoutMsByScale` overrides
+and an injectable `executor` for offline tests.
+
+Omit `--out` to print a JSON report or an array for `--all`. Reports include
+parameter context, so review them before sharing. A failed warm-up is recorded
+separately. The first measured error or timeout sets `failure_threshold` and
+stops that operation. `--continue-on-timeout` probes larger limits after a
+timeout. `max_safe_limit` stays at the last success before the failure.
+`latency_per_item_ms` divides that run's latency by the requested limit, so
+use a collection at least as large as the largest scale. A failed first scale
+gives `pattern_viable: false` and a safe limit of zero.
+
+`--write-metadata` writes a copy with `performance` on the profiled entries.
+It includes the target, scaling, recommendation and detected patterns that
+failed, such as `whose` filters or batch property reads.
+
 ### Import or measure a saved catalog
 
 Run `npm run import-catalog -- --config server.json --catalog tools.json --out capture`
