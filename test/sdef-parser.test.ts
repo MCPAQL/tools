@@ -17,6 +17,42 @@ import {
 
 // --- XML parsing ---
 
+const MAIL_SDEF_PATH = "/System/Applications/Mail.app/Contents/Resources/Mail.sdef";
+const MAIL_DICTIONARY = '<dictionary title="Mail Terminology"/>';
+
+test("parseSdefXml: a trimmed app name overrides the bundle and dictionary", () => {
+  assert.equal(parseSdefXml(MAIL_DICTIONARY, MAIL_SDEF_PATH, "  My Mail  ").application, "My Mail");
+  assert.equal(parseSdefXml(MAIL_DICTIONARY, undefined, "My Mail").application, "My Mail");
+});
+
+test("parseSdefXml: use the nearest named app bundle when the override is blank or absent", () => {
+  for (const [filePath, expected] of [
+    [MAIL_SDEF_PATH, "Mail"],
+    ["/Applications/Visual Studio Code.app/Contents/Resources/Code.sdef", "Visual Studio Code"],
+    ["Host.app/Contents/Helpers/Mail Helper.App/Contents/Resources/Main.sdef/", "Mail Helper"],
+    ["Outer.app/Unused.app/../Resources/Terms.sdef", "Outer"],
+    ["/Applications/Mail.APP///", "Mail"],
+  ]) {
+    assert.equal(parseSdefXml(MAIL_DICTIONARY, filePath).application, expected, filePath);
+    assert.equal(parseSdefXml(MAIL_DICTIONARY, filePath, " \t ").application, expected, filePath);
+  }
+});
+
+test("parseSdefXml: a standalone dictionary keeps its title even with app-like filenames", () => {
+  for (const filePath of ["Mail.sdef", "/tmp/Mail.app.sdef", "Mail.app.old/Terms.sdef", ".app/Terms.sdef"]) {
+    assert.equal(parseSdefXml(MAIL_DICTIONARY, filePath, "").application, "Mail Terminology", filePath);
+  }
+});
+
+test("parseSdefXml: missing and blank titles fall back to the file stem or source label", () => {
+  for (const xml of ["<dictionary/>", '<dictionary title=""/>', '<dictionary title="   "/>']) {
+    assert.equal(parseSdefXml(xml, MAIL_SDEF_PATH).application, "Mail");
+    assert.equal(parseSdefXml(xml, "/tmp/Local Terms.sdef").application, "Local Terms");
+    assert.equal(parseSdefXml(xml, "fixture").application, "fixture");
+    assert.equal(parseSdefXml(xml).application, "unknown");
+  }
+});
+
 test("parseSdefXml: parses minimal sdef with one suite and one command", () => {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <dictionary title="Test App">
@@ -319,8 +355,6 @@ test("sdefToOperations: can exclude properties and elements", () => {
 
 // --- Real Mail.sdef integration test ---
 
-const MAIL_SDEF_PATH = "/System/Applications/Mail.app/Contents/Resources/Mail.sdef";
-
 test("parseSdefFile: parses real Mail.sdef", async (t) => {
   try {
     await access(MAIL_SDEF_PATH);
@@ -330,6 +364,7 @@ test("parseSdefFile: parses real Mail.sdef", async (t) => {
   }
 
   const sdef = await parseSdefFile(MAIL_SDEF_PATH);
+  assert.equal(sdef.application, "Mail");
   assert.ok(sdef.suites.length > 0, "Expected at least one suite");
 
   // Mail.app typically has a "Mail" suite and "Standard Suite"

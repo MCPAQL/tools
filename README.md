@@ -59,6 +59,14 @@ absolute `cwd` paths, literal `env` values and detected launch credentials with
 `<redacted>`. A `LAUNCH_CONFIG_REDACTED` warning means the captured launch settings
 changed. Review them and recapture before generating an adapter.
 
+### Interrogate a macOS application
+
+Run `npm run sdef-interrogate -- --app Mail --out capture` to locate Mail's scripting
+dictionary, or pass `--sdef <path.sdef>` to read a specific file. A nonblank `--app`
+sets the application name even when you supply the file. Otherwise, discovery uses
+the nearest enclosing `.app` bundle name, then the dictionary title. An untitled
+standalone file uses its filename without the `.sdef` extension.
+
 ### Import or measure a saved catalog
 
 Run `npm run import-catalog -- --config server.json --catalog tools.json --out capture`

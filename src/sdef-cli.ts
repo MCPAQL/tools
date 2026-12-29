@@ -2,10 +2,10 @@
  * CLI for interrogating macOS applications via their .sdef scripting dictionaries.
  *
  * Usage:
- *   npx tsx src/sdef-cli.ts --sdef /path/to/App.sdef --out <directory>
+ *   npx tsx src/sdef-cli.ts --sdef /path/to/App.sdef [--app <name>] --out <directory>
  *   npx tsx src/sdef-cli.ts --app Mail --out <directory>
  *
- * When --app is used, the .sdef is located automatically from /Applications/<App>.app.
+ * --app overrides the application name and locates the dictionary when --sdef is omitted.
  *
  * SPDX-License-Identifier: AGPL-3.0-only
  */
@@ -50,33 +50,35 @@ async function findSdefPath(appName: string): Promise<string> {
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const outDir = args.out;
-  const sdefPath = args.sdef;
-  const appName = args.app;
+  let resolvedPath = args.sdef;
+  const appName = args.app?.trim();
 
   if (!outDir) {
     throw new Error(
-      "Usage: mcpaql-sdef-interrogate --sdef <path.sdef> --out <directory>\n" +
+      "Usage: mcpaql-sdef-interrogate --sdef <path.sdef> [--app <AppName>] --out <directory>\n" +
       "       mcpaql-sdef-interrogate --app <AppName> --out <directory>",
     );
   }
 
-  if (!sdefPath && !appName) {
-    throw new Error("Either --sdef <path> or --app <name> is required.");
+  if (!resolvedPath) {
+    if (!appName) {
+      throw new Error("Either --sdef <path> or --app <name> is required.");
+    }
+    resolvedPath = await findSdefPath(appName);
   }
 
-  const resolvedPath = sdefPath ?? (await findSdefPath(appName!));
-  const sdef = await parseSdefFile(resolvedPath);
+  const sdef = await parseSdefFile(resolvedPath, appName);
   const { operations, warnings } = sdefToOperations(sdef);
 
   const bundle: DiscoveryBundle = {
     schema_version: "1.0.0-draft",
     source: {
-      name: sdef.application || appName || path.basename(resolvedPath, ".sdef"),
-      server_url: `native-applescript://${sdef.application || appName}`,
+      name: sdef.application,
+      server_url: `native-applescript://${sdef.application}`,
       transport: "native-applescript",
       captured_at: new Date().toISOString(),
       server: {
-        name: sdef.application || appName,
+        name: sdef.application,
         version: "native",
       },
       auth: {
