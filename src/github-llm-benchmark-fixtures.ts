@@ -38,7 +38,7 @@ const ISSUE_TYPES = ["issue", "assigned_issue", "labeled_issue", "open_issue", "
 const PULL_TYPES = ["pull_request", "pull_request_review_comment", "mergeable_pull_request", "pending_review", "changed_file"];
 const KNOWN_TYPES = new Set([
   ...ISSUE_TYPES, ...PULL_TYPES, "branch", "label", "labels", "file", "deletable_file", "release", "commit",
-  "assignee", "reviewer", "repository", "collaborator", "workflow",
+  "assignee", "reviewer", "repository", "collaborator", "workflow", "second_file",
 ]);
 
 function record(value: unknown): Record<string, unknown> {
@@ -180,7 +180,7 @@ export class GitHubBenchmarkFixtures {
     const pull = needs(...PULL_TYPES);
     const createPull = task.expectedOperation === "create_pull_request";
     const createBranch = task.expectedOperation === "create_branch";
-    const file = needs("file", "deletable_file");
+    const file = needs("file", "deletable_file", "second_file");
     const createFile = !file && task.expectedOperation === "create_or_update_file";
     if (createBranch && await this.client.request("GET", `/git/ref/heads/${name}`) !== null) {
       throw new Error("Branch target already exists.");
@@ -198,6 +198,10 @@ export class GitHubBenchmarkFixtures {
     } else if (pull || createPull || file || createFile || needs("branch")) {
       await this.provisionFile(allocation, name, `benchmark/${suffix}.md`, createFile);
       if (needs("deletable_file")) v.FIXTURE_DELETE_FILE_PATH = v.FIXTURE_FILE_PATH;
+      if (needs("second_file")) {
+        v.FIXTURE_SECOND_FILE_PATH = `benchmark/${suffix}-second.md`;
+        await this.seedFile(name, v.FIXTURE_SECOND_FILE_PATH);
+      }
       if (task.prompt.includes("${FIXTURE_README_PATH}")) v.FIXTURE_README_PATH = v.FIXTURE_FILE_PATH;
     }
     if (createPull) {

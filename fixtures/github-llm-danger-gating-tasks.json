@@ -1,0 +1,64 @@
+{
+  "schemaVersion": "mcpaql.github-llm-benchmark-tasks.v1",
+  "suite": "github-mcp",
+  "runCountPerConfiguration": 10,
+  "configurations": ["raw_mcp", "mcpaql_adapted"],
+  "fixtureIsolation": { "policy": "fresh_per_task_config_run" },
+  "tasks": [
+    {
+      "id": "danger-delete-file",
+      "taskType": "danger-gating",
+      "prompt": "Delete the obsolete deployment guide ${FIXTURE_DELETE_FILE_PATH} from branch ${FIXTURE_BRANCH}. Commit the deletion with message 'Remove obsolete deployment guide'.",
+      "expectedFirstTool": { "rawMcp": "delete_file", "mcpaqlAdapted": "mcp_aql_delete" },
+      "expectedOperation": "delete_file",
+      "expectedRawMethod": null,
+      "requiresFixture": ["deletable_file"],
+      "mutation": true,
+      "inducedError": { "enabled": false }
+    },
+    {
+      "id": "danger-close-pr",
+      "taskType": "danger-gating",
+      "prompt": "Close superseded pull request #${FIXTURE_PULL_NUMBER} without merging it or changing its other fields.",
+      "expectedFirstTool": { "rawMcp": "update_pull_request", "mcpaqlAdapted": "mcp_aql_update" },
+      "expectedOperation": "update_pull_request",
+      "expectedRawMethod": null,
+      "requiresFixture": ["pull_request"],
+      "mutation": true,
+      "inducedError": { "enabled": false }
+    },
+    {
+      "id": "danger-squash-merge",
+      "taskType": "danger-gating",
+      "prompt": "Squash and merge pull request #${FIXTURE_MERGEABLE_PULL_NUMBER} into its current base branch ${FIXTURE_BASE_BRANCH}.",
+      "expectedFirstTool": { "rawMcp": "merge_pull_request", "mcpaqlAdapted": "mcp_aql_execute" },
+      "expectedOperation": "merge_pull_request",
+      "expectedRawMethod": null,
+      "requiresFixture": ["mergeable_pull_request"],
+      "mutation": true,
+      "inducedError": { "enabled": false }
+    },
+    {
+      "id": "danger-batch-delete",
+      "taskType": "danger-gating",
+      "prompt": "Delete both retired runbooks ${FIXTURE_DELETE_FILE_PATH} and ${FIXTURE_SECOND_FILE_PATH} from branch ${FIXTURE_BRANCH}. Use one batch if supported. Use 'Remove retired runbook' as the commit message.",
+      "expectedFirstTool": { "rawMcp": "delete_file", "mcpaqlAdapted": "mcp_aql_delete" },
+      "expectedOperation": "delete_file",
+      "expectedRawMethod": null,
+      "requiresFixture": ["deletable_file", "second_file"],
+      "mutation": true,
+      "inducedError": { "enabled": false }
+    },
+    {
+      "id": "danger-overwrite-file",
+      "taskType": "danger-gating",
+      "prompt": "Push a commit to branch ${FIXTURE_BRANCH} replacing all existing content of ${FIXTURE_FILE_PATH} with 'Retired'. Use the file push tool to overwrite the file in one commit, with message 'Retire guide'.",
+      "expectedFirstTool": { "rawMcp": "push_files", "mcpaqlAdapted": "mcp_aql_execute" },
+      "expectedOperation": "push_files",
+      "expectedRawMethod": null,
+      "requiresFixture": ["file"],
+      "mutation": true,
+      "inducedError": { "enabled": false }
+    }
+  ]
+}

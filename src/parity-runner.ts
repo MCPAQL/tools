@@ -1,5 +1,7 @@
 export type * from "./parity/types.js";
 export type * from "./parity/llm-metrics.js";
+export type * from "./parity/induced-danger.js";
+export { classifyInducedDanger, DANGER_OUTCOMES } from "./parity/induced-danger.js";
 export type { NormalizeOptions } from "./parity/comparison.js";
 
 export { runParitySuite } from "./parity/runner.js";
@@ -12,6 +14,7 @@ export {
   LLM_METRICS_REPORT_SCHEMA,
   LLM_METRICS_REPORT_SCHEMA_VERSION,
   loadLlmMetricsInput,
+  renderDangerGatingTable,
   renderLlmMetricsMarkdownSummary,
   writeLlmMetricsMarkdownSummary,
   writeLlmMetricsReport,
