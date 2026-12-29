@@ -19,36 +19,54 @@ export async function loadBundle(bundlePath: string): Promise<DiscoveryBundle> {
   return parseJsonText<DiscoveryBundle>(content, `discovery bundle '${bundlePath}'`);
 }
 
-async function loadExpectedOperations(options: {
-  bundlePath: string;
-  expectedSchemaPath?: string;
-}): Promise<
-  Array<{
-    operation_name: string;
-    endpoint: EndpointCategory;
-    params: Array<{ name: string }>;
-  }>
-> {
+interface SchemaTenancy {
+  noun?: unknown;
+  list_operation?: unknown;
+  unscoped_operations?: unknown;
+}
+
+function loadTenancy(tenancy?: SchemaTenancy) {
+  if (!tenancy) return undefined;
+  const { noun, list_operation, unscoped_operations = [] } = tenancy;
+  // Don't hide differences when the schema can't establish the generator's scope.
+  if (typeof noun !== "string" || !/^[a-z][a-z0-9_]*$/.test(noun)) return undefined;
+  if (typeof list_operation !== "string" || !list_operation.trim()) return undefined;
+  if (!Array.isArray(unscoped_operations) || !unscoped_operations.every((name) => typeof name === "string")) {
+    return undefined;
+  }
+
+  return {
+    noun,
+    param: `${noun}_id`,
+    // The tenant list is always unscoped, even when omitted from unscoped_operations.
+    unscopedOperations: new Set([list_operation, ...unscoped_operations]),
+  };
+}
+
+async function loadExpectedOperations(options: { bundlePath: string; expectedSchemaPath?: string }) {
   if (!options.expectedSchemaPath) {
     const bundle = await loadBundle(options.bundlePath);
-    return bundle.normalized_bundle.operations.map((operation) => ({
+    const operations = bundle.normalized_bundle.operations.map((operation) => ({
       operation_name: operation.operation_name,
       endpoint: operation.endpoint,
       params: operation.params.map((param) => ({ name: param.name })),
     }));
+    return { operations, tenancy: undefined };
   }
 
   const schema = parseJsonText<{
+    tenancy?: SchemaTenancy;
     operations?: Record<string, Array<{ name: string; params?: Record<string, unknown> }>>;
   }>(await readFile(options.expectedSchemaPath, "utf8"), `adapter schema '${options.expectedSchemaPath}'`);
 
-  return Object.entries(schema.operations ?? {}).flatMap(([endpoint, operations]) =>
-    (operations ?? []).map((operation) => ({
+  const operations = Object.entries(schema.operations ?? {}).flatMap(([endpoint, entries]) =>
+    (entries ?? []).map((operation) => ({
       operation_name: operation.name,
       endpoint: endpoint.toUpperCase() as EndpointCategory,
       params: Object.keys(operation.params ?? {}).map((name) => ({ name })),
     })),
   );
+  return { operations, tenancy: loadTenancy(schema.tenancy) };
 }
 
 export async function runDifferentialValidation(options: {
@@ -61,14 +79,9 @@ export async function runDifferentialValidation(options: {
     env?: Record<string, string>;
   };
 }): Promise<DifferentialReport> {
-  const sourceOperations = await loadExpectedOperations({
-    bundlePath: options.bundlePath,
-    expectedSchemaPath: options.expectedSchemaPath,
-  });
-  const tenancy = await loadTenancy(options.expectedSchemaPath);
+  const { operations: sourceOperations, tenancy } = await loadExpectedOperations(options);
   // Operations and parameters the generator adds for tenant switching (see adapter-generator tenancy).
   const tenancyOperations = tenancy ? new Set([`get_active_${tenancy.noun}`, `set_active_${tenancy.noun}`]) : new Set<string>();
-  const tenancyParam = tenancy ? `${tenancy.noun}_id` : undefined;
   const isSynthetic = (name: string) => name === SYNTHETIC_INTROSPECT_OPERATION || tenancyOperations.has(name);
   const { client, transport } = await connectStdioAdapter(options.server);
 
@@ -132,12 +145,11 @@ export async function runDifferentialValidation(options: {
       const detail = detailPayload.data?.operation;
       const adapterToolName = detail?.mcpTool ?? detail?.mcp_tool;
       const sourceParams = new Set(operation.params.map((parameter) => parameter.name));
-      const adapterParams = new Set(
-        (detail?.parameters ?? [])
-          .map((parameter) => parameter.name)
-          // The generated per-call tenant parameter is expected on scoped operations.
-          .filter((name) => name !== tenancyParam || sourceParams.has(name)),
-      );
+      const adapterParams = new Set((detail?.parameters ?? []).map((parameter) => parameter.name));
+      // Only scoped operations receive a per-call selector. A source-owned ID still has to match.
+      if (tenancy && !tenancy.unscopedOperations.has(operation.operation_name) && !sourceParams.has(tenancy.param)) {
+        adapterParams.delete(tenancy.param);
+      }
 
       operations.push({
         operation: operation.operation_name,
@@ -168,10 +180,4 @@ export async function runDifferentialValidation(options: {
   } finally {
     await transport.close();
   }
-}
-
-async function loadTenancy(schemaPath: string | undefined): Promise<{ noun: string } | undefined> {
-  if (!schemaPath) return undefined;
-  const schema = parseJsonText<{ tenancy?: { noun?: unknown } }>(await readFile(schemaPath, "utf8"), `adapter schema '${schemaPath}'`);
-  return typeof schema.tenancy?.noun === "string" ? { noun: schema.tenancy.noun } : undefined;
 }
